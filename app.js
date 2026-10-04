@@ -1100,14 +1100,23 @@ function prepocitajSumy() {
 // zapamätané poradie môže medzitým zostarnúť (zmazanie inej položky, sync z Drive).
 let _upravovanaPolozkaKatalogu = null;
 
-// Ak prebieha úprava a používateľ prepne na INÝ typ, než má upravovaná položka,
-// úpravu zrušíme — inak by uloženie nahradilo balíček položkou alebo naopak.
-// Vráti true, ak sa úprava zrušila.
-function _zrusUpravuPriPrepnutiTypu(kliknutyTyp) {
+// Prehliadač môže po znovunačítaní stránky vrátiť hodnotu skrytého poľa
+// (obnova formulárov). Príznak úpravy bez odkazu na položku nedáva zmysel,
+// preto ho pri čerstvom načítaní stránky vynulujeme.
+window.addEventListener('pageshow', (e) => {
+    if (e.persisted) return; // návrat z pamäte prehliadača — stav JS aj formulára ostal celý
+    const pole = document.getElementById('katalog-uprava-id');
+    if (pole && pole.value !== '' && !_upravovanaPolozkaKatalogu) pole.value = '';
+});
+
+// Počas úpravy sa typ (Položka/Balíček) prepnúť nedá — uloženie by nahradilo
+// balíček položkou alebo naopak. Rozrobenú úpravu pri tom NEzahadzujeme (omylom
+// ťuknuté tlačidlo by zmazalo rozpísaný balíček), len to oznámime.
+// Vráti true, ak sa prepnutie zablokovalo.
+function _blokujPrepnutieTypuPocasUpravy(kliknutyTyp) {
     if (document.getElementById('katalog-uprava-id').value === '') return false;
     if (document.getElementById('katalog-typ-vstupu').value === kliknutyTyp) return false;
-    document.getElementById('zrusit-upravu-btn').click();
-    if (typeof ukazToast === 'function') ukazToast('Úprava bola zrušená (prepnutý typ).', 'info');
+    if (typeof ukazToast === 'function') ukazToast('Počas úpravy sa typ nedá prepnúť – úpravu najprv ulož alebo zruš.', 'info', 4000);
     return true;
 }
 
@@ -1127,14 +1136,13 @@ function _odmietniUlozenieUpravy() {
     document.getElementById('katalog-uprava-id').value = "";
     _upravovanaPolozkaKatalogu = null;
     document.getElementById('katalog-form-nadpis').innerText = 'Pridať do katalógu';
-    // Tlačidlo Zrušiť ostáva viditeľné, aby sa vyplnený formulár dal vyprázdniť.
+    // Tlačidlo Zrušiť musí byť viditeľné, aby sa vyplnený formulár dal vyprázdniť.
+    document.getElementById('zrusit-upravu-btn').style.display = 'block';
     alert('Upravovaná položka už v katalógu nie je. Nič sa neuložilo.\n\nFormulár ostal vyplnený – ak ju chceš pridať ako novú, klikni znova na Uložiť. Inak klikni Zrušiť.');
 }
 
 document.getElementById('btn-typ-polozka').addEventListener('click', () => {
-    // Po prípadnom zrušení úpravy pokračujeme ďalej a formulár na Položku
-    // prepneme tu (nespoliehame sa na vnorené kliknutie z tlačidla Zrušiť).
-    _zrusUpravuPriPrepnutiTypu('polozka');
+    if (_blokujPrepnutieTypuPocasUpravy('polozka')) return;
     document.getElementById('btn-typ-polozka').className = 'btn-primary btn-small';
     document.getElementById('btn-typ-balik').className = 'btn-secondary btn-small';
     document.getElementById('katalog-sekcia-polozka').style.display = 'block';
@@ -1143,7 +1151,7 @@ document.getElementById('btn-typ-polozka').addEventListener('click', () => {
 });
 
 document.getElementById('btn-typ-balik').addEventListener('click', () => {
-    _zrusUpravuPriPrepnutiTypu('balik');
+    if (_blokujPrepnutieTypuPocasUpravy('balik')) return;
     document.getElementById('btn-typ-balik').className = 'btn-primary btn-small';
     document.getElementById('btn-typ-polozka').className = 'btn-secondary btn-small';
     document.getElementById('katalog-sekcia-polozka').style.display = 'none';
@@ -1598,6 +1606,16 @@ document.getElementById('zrusit-upravu-btn').addEventListener('click', () => {
     document.getElementById('katalog-cena').value = "";
     document.getElementById('balik-nazov').value = "";
     document.getElementById('zoznam-poloziek-balika').innerHTML = '';
+    // Vrátime aj polia, ktoré úprava predvyplnila — inak by ich ďalšia NOVÁ
+    // položka potichu zdedila (DPH, kategóriu, technický popis). Rovnaké
+    // hodnoty nastavuje dokonciUlozenieKatalogu po uložení.
+    document.getElementById('katalog-kategoria').value = 'material';
+    document.getElementById('katalog-popis').value = '';
+    document.getElementById('box-technicky-popis').style.display = 'none';
+    document.getElementById('btn-ukaz-popis').style.display = 'none';
+    let profilPreDph = {};
+    try { profilPreDph = JSON.parse(localStorage.getItem('easycena_profil')) || {}; } catch (e) {}
+    document.getElementById('katalog-dph').value = profilPreDph.sadzbaDph || '23';
     document.getElementById('zrusit-upravu-btn').style.display = 'none';
     document.getElementById('katalog-form-nadpis').innerText = 'Pridať do katalógu';
     document.getElementById('btn-typ-polozka').click();
