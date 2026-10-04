@@ -2367,14 +2367,29 @@ const PDF_MAX_Y = 268;
 // Vykreslí podpisovú časť dodávateľa: obrázok podpisu/pečiatky (alebo prázdnu
 // čiaru, ak podpis nie je nahratý) + popisný text pod ňou. Zdieľané cenovou
 // ponukou aj režimom "podpis" v súpise prác.
+// Načíta obrázok (logo firmy, logo značky, podpis) a vráti jeho rozmery.
+// Na rozdiel od pôvodného čakania len na onload sa VŽDY ukončí: pri chybe
+// načítania, pri nulovom rozmere aj po časovom limite vyhodí chybu. Tú zachytí
+// try/catch pri danom obrázku, takže PDF vznikne bez neho. Predtým jeden
+// nenačítateľný obrázok zablokoval tvorbu PDF natrvalo a bez hlásenia.
+function _nacitajRozmeryObrazka(src) {
+    return new Promise((resolve, reject) => {
+        const img = new Image();
+        const casovac = setTimeout(() => reject(new Error('Obrázok sa nenačítal včas')), 5000);
+        img.onload = () => {
+            clearTimeout(casovac);
+            if (!img.width || !img.height) { reject(new Error('Obrázok má nulový rozmer')); return; }
+            resolve({ w: img.width, h: img.height });
+        };
+        img.onerror = () => { clearTimeout(casovac); reject(new Error('Obrázok sa nedá načítať')); };
+        img.src = src;
+    });
+}
+
 async function _pdfPodpisDodavatela(doc, y, ulozenyPodpis, textPodpisuPdf) {
     if (ulozenyPodpis) {
         try {
-            const imgPropsP = await new Promise((resolve) => {
-                const img = new Image();
-                img.onload = () => resolve({ w: img.width, h: img.height });
-                img.src = ulozenyPodpis;
-            });
+            const imgPropsP = await _nacitajRozmeryObrazka(ulozenyPodpis);
 
             const maxSirkaP = 50;
             const maxVyskaP = 20;
@@ -2386,7 +2401,13 @@ async function _pdfPodpisDodavatela(doc, y, ulozenyPodpis, textPodpisuPdf) {
             const poziciaY = (y + 15) - vyslednaVyskaP;
 
             doc.addImage(ulozenyPodpis, 'PNG', poziciaX, poziciaY, vyslednaSirkaP, vyslednaVyskaP);
-        } catch(e) { console.error("Chyba podpisu", e); }
+        } catch(e) {
+            console.error("Chyba podpisu", e);
+            // Namiesto obrázka aspoň čiara na podpis (ako keď podpis nie je nahratý).
+            doc.setDrawColor(150, 150, 150);
+            doc.line(140, y + 15, 190, y + 15);
+            if (typeof ukazToast === 'function') ukazToast('⚠️ Podpis sa nedal načítať – PDF je bez neho', 'error', 5000);
+        }
     } else {
         doc.setDrawColor(150, 150, 150);
         doc.line(140, y + 15, 190, y + 15);
@@ -2421,11 +2442,7 @@ async function vygenerujPDF(akcia) {
     // LOGO A NADPIS
     if (ulozeneLogo) {
         try {
-            const imgProps = await new Promise((resolve) => {
-                const img = new Image();
-                img.onload = () => resolve({ w: img.width, h: img.height });
-                img.src = ulozeneLogo;
-            });
+            const imgProps = await _nacitajRozmeryObrazka(ulozeneLogo);
 
             const maxSirka = 50;
             const maxVyska = 18;
@@ -2434,7 +2451,10 @@ async function vygenerujPDF(akcia) {
             const vyslednaVyska = imgProps.h * pomer;
 
             doc.addImage(ulozeneLogo, 'PNG', 20, 10, vyslednaSirka, vyslednaVyska);
-        } catch(e) { console.error("Chyba loga firmy", e); }
+        } catch(e) {
+            console.error("Chyba loga firmy", e);
+            if (typeof ukazToast === 'function') ukazToast('⚠️ Logo firmy sa nedalo načítať – PDF je bez neho', 'error', 5000);
+        }
     }
 
     doc.setFont("Roboto", "bold");
@@ -2474,11 +2494,7 @@ async function vygenerujPDF(akcia) {
         
         if (najdenaZnacka && najdenaZnacka.logoBase64) {
             try {
-                const imgPropsZ = await new Promise((resolve) => {
-                    const img = new Image();
-                    img.onload = () => resolve({ w: img.width, h: img.height });
-                    img.src = najdenaZnacka.logoBase64;
-                });
+                const imgPropsZ = await _nacitajRozmeryObrazka(najdenaZnacka.logoBase64);
 
                 // Maximálne rozmery pre logo značky (trochu menšie ako hlavné logo)
                 const maxSirkaZ = 35; 
@@ -2493,7 +2509,10 @@ async function vygenerujPDF(akcia) {
 
                 doc.addImage(najdenaZnacka.logoBase64, 'PNG', poziciaX, poziciaY, vyslednaSirkaZ, vyslednaVyskaZ);
                 y = 50; // Zväčšíme odstup pre Dodávateľa a Odberateľa, aby nenarazili do loga značky
-            } catch(e) { console.error("Chyba loga znacky", e); }
+            } catch(e) {
+                console.error("Chyba loga znacky", e);
+                if (typeof ukazToast === 'function') ukazToast('⚠️ Logo značky sa nedalo načítať – PDF je bez neho', 'error', 5000);
+            }
         }
     }
     
