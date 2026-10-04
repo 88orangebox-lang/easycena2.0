@@ -19,8 +19,12 @@ document.addEventListener('DOMContentLoaded', () => {
     nacitajProfil();
     vykresliKatalog();
     vykresliArchiv();
+    // Roletka značiek musí byť naplnená PRED obnovou rozpracovanej ponuky, inak
+    // sa uložená značka nemá na čo "chytiť" a pri každom štarte sa stratí.
+    // try/catch je povinný: chyba v zozname značiek nesmie zastaviť obnovu ponuky.
+    try { vykresliZoznamZnaciek(); } catch (e) { console.error('Značky sa nepodarilo vykresliť:', e); }
     obnovRozpracovanuPonuku();
-    
+
     if (document.querySelectorAll('.polozka-riadok').length === 0) {
         pridajRiadok(); 
     }
