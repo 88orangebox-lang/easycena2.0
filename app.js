@@ -1094,7 +1094,47 @@ function prepocitajSumy() {
 // ==========================================
 // SPRÁVA KATALÓGU A BALÍČKOV
 // ==========================================
+// Odkaz na objekt položky/balíčka, ktorý je práve vo formulári úpravy.
+// Skryté pole katalog-uprava-id slúži už len ako príznak "prebieha úprava";
+// skutočná pozícia v poli sa zisťuje až pri ukladaní (katalog.indexOf), lebo
+// zapamätané poradie môže medzitým zostarnúť (zmazanie inej položky, sync z Drive).
+let _upravovanaPolozkaKatalogu = null;
+
+// Ak prebieha úprava a používateľ prepne na INÝ typ, než má upravovaná položka,
+// úpravu zrušíme — inak by uloženie nahradilo balíček položkou alebo naopak.
+// Vráti true, ak sa úprava zrušila.
+function _zrusUpravuPriPrepnutiTypu(kliknutyTyp) {
+    if (document.getElementById('katalog-uprava-id').value === '') return false;
+    if (document.getElementById('katalog-typ-vstupu').value === kliknutyTyp) return false;
+    document.getElementById('zrusit-upravu-btn').click();
+    if (typeof ukazToast === 'function') ukazToast('Úprava bola zrušená (prepnutý typ).', 'info');
+    return true;
+}
+
+// Upravovaná položka už v poli katalog nie je (bola zmazaná, alebo sa katalóg
+// medzitým vymenil synchronizáciou). Nič neukladáme a povieme prečo.
+function _odmietniUlozenieUpravy() {
+    const povodna = _upravovanaPolozkaKatalogu;
+    const kluc = povodna ? _idKatalogPolozky(povodna) : null;
+    const rovnakaExistuje = !!kluc && katalog.some(p => p && _idKatalogPolozky(p) === kluc);
+    if (rovnakaExistuje) {
+        // Položka v katalógu je, len v novom (stiahnutom) zozname — formulár
+        // vyprázdnime, aby ďalšie Uložiť nevyrobilo duplicitu.
+        document.getElementById('zrusit-upravu-btn').click();
+        alert('Katalóg sa medzitým aktualizoval, preto sa nič neuložilo.\n\nOtvor úpravu položky znova (ceruzka v zozname) a zmenu zopakuj.');
+        return;
+    }
+    document.getElementById('katalog-uprava-id').value = "";
+    _upravovanaPolozkaKatalogu = null;
+    document.getElementById('katalog-form-nadpis').innerText = 'Pridať do katalógu';
+    // Tlačidlo Zrušiť ostáva viditeľné, aby sa vyplnený formulár dal vyprázdniť.
+    alert('Upravovaná položka už v katalógu nie je. Nič sa neuložilo.\n\nFormulár ostal vyplnený – ak ju chceš pridať ako novú, klikni znova na Uložiť. Inak klikni Zrušiť.');
+}
+
 document.getElementById('btn-typ-polozka').addEventListener('click', () => {
+    // Po prípadnom zrušení úpravy pokračujeme ďalej a formulár na Položku
+    // prepneme tu (nespoliehame sa na vnorené kliknutie z tlačidla Zrušiť).
+    _zrusUpravuPriPrepnutiTypu('polozka');
     document.getElementById('btn-typ-polozka').className = 'btn-primary btn-small';
     document.getElementById('btn-typ-balik').className = 'btn-secondary btn-small';
     document.getElementById('katalog-sekcia-polozka').style.display = 'block';
@@ -1103,6 +1143,7 @@ document.getElementById('btn-typ-polozka').addEventListener('click', () => {
 });
 
 document.getElementById('btn-typ-balik').addEventListener('click', () => {
+    _zrusUpravuPriPrepnutiTypu('balik');
     document.getElementById('btn-typ-balik').className = 'btn-primary btn-small';
     document.getElementById('btn-typ-polozka').className = 'btn-secondary btn-small';
     document.getElementById('katalog-sekcia-polozka').style.display = 'none';
@@ -1177,7 +1218,19 @@ document.getElementById('btn-ukaz-popis').addEventListener('click', function() {
 document.getElementById('ulozit-do-katalogu-btn').addEventListener('click', () => {
     const rezim = document.getElementById('katalog-typ-vstupu').value;
     const upravaId = document.getElementById('katalog-uprava-id').value;
-    
+
+    // Pri úprave zisťujeme skutočnú pozíciu položky až teraz, podľa odkazu na
+    // objekt. Ak už v katalógu nie je, nič neuložíme (predtým sa prepísala
+    // cudzia položka alebo v poli vznikla diera).
+    let indexUpravy = -1;
+    if (upravaId !== "") {
+        indexUpravy = _upravovanaPolozkaKatalogu ? katalog.indexOf(_upravovanaPolozkaKatalogu) : -1;
+        if (indexUpravy === -1) {
+            _odmietniUlozenieUpravy();
+            return;
+        }
+    }
+
     if (rezim === 'polozka') {
         const kategoria = document.getElementById('katalog-kategoria').value;
         const nazov = document.getElementById('katalog-nazov').value.trim();
@@ -1188,7 +1241,7 @@ document.getElementById('ulozit-do-katalogu-btn').addEventListener('click', () =
 
         if (nazov && !isNaN(cena)) {
             if (upravaId !== "") {
-                katalog[parseInt(upravaId)] = { typ: 'polozka', kategoria, nazov, mj, cena, dph, popis }; 
+                katalog[indexUpravy] = { typ: 'polozka', kategoria, nazov, mj, cena, dph, popis };
             } else {
                 katalog.push({ typ: 'polozka', kategoria, nazov, mj, cena, dph, popis }); 
             }
@@ -1229,7 +1282,7 @@ document.getElementById('ulozit-do-katalogu-btn').addEventListener('click', () =
         
         if (nazovBalika && polozkyUlozene.length > 0) {
             if (upravaId !== "") {
-                katalog[parseInt(upravaId)] = { typ: 'balik', nazov: nazovBalika, polozky: polozkyUlozene };
+                katalog[indexUpravy] = { typ: 'balik', nazov: nazovBalika, polozky: polozkyUlozene };
             } else {
                 katalog.push({ typ: 'balik', nazov: nazovBalika, polozky: polozkyUlozene });
             }
@@ -1244,8 +1297,9 @@ function dokonciUlozenieKatalogu() {
     localStorage.setItem('easycena_katalog', JSON.stringify(katalog));
     if (typeof oznacZmeneny === 'function') oznacZmeneny('katalog');
     vykresliKatalog();
-    
+
     document.getElementById('katalog-uprava-id').value = "";
+    _upravovanaPolozkaKatalogu = null;
     document.getElementById('katalog-nazov').value = '';
     document.getElementById('katalog-cena').value = '';
     document.getElementById('katalog-kategoria').value = 'material';
@@ -1469,6 +1523,8 @@ function vykresliKatalog() {
 
 function upravKatalog(index) {
     const p = katalog[index];
+    if (!p) return; // zoznam na obrazovke je zastaraný — položka na tejto pozícii už nie je
+    _upravovanaPolozkaKatalogu = p;
     document.getElementById('katalog-uprava-id').value = index;
     document.getElementById('zrusit-upravu-btn').style.display = 'block';
     window.scrollTo(0, 0);
@@ -1508,12 +1564,15 @@ function upravKatalog(index) {
 }
 
 function duplikujKatalog(index) {
+    if (!katalog[index]) return; // zastaraný zoznam — položka na tejto pozícii už nie je
+
     // 1. Zavoláme existujúcu funkciu na úpravu (tá nám pohodlne vyplní celý formulár dátami)
     upravKatalog(index);
-    
-    // 2. Trik: Okamžite zmažeme "ID úpravy". Tým pádom si apka pri ukladaní 
+
+    // 2. Trik: Okamžite zmažeme "ID úpravy". Tým pádom si apka pri ukladaní
     // bude myslieť, že ide o úplne novú položku a neprepíše ti ten pôvodný originál.
     document.getElementById('katalog-uprava-id').value = "";
+    _upravovanaPolozkaKatalogu = null;
     
     // 3. Upravíme nadpis, aby si vedel, že robíš kópiu
     const p = katalog[index];
@@ -1526,6 +1585,7 @@ function duplikujKatalog(index) {
 
 document.getElementById('zrusit-upravu-btn').addEventListener('click', () => {
     document.getElementById('katalog-uprava-id').value = "";
+    _upravovanaPolozkaKatalogu = null;
     document.getElementById('katalog-nazov').value = "";
     document.getElementById('katalog-cena').value = "";
     document.getElementById('balik-nazov').value = "";
@@ -1536,11 +1596,21 @@ document.getElementById('zrusit-upravu-btn').addEventListener('click', () => {
 });
 
 function zmazZKatalogu(index) {
-    if(confirm("Zmazať z katalógu?")) {
+    if (index < 0 || index >= katalog.length) return; // zastaraný zoznam
+    const mazana = katalog[index];
+    // Názov v otázke: ak by zoznam na obrazovke nesedel s dátami, je to hneď vidieť.
+    const nazovMazanej = (mazana && mazana.nazov) ? ' „' + mazana.nazov + '“' : '';
+    if(confirm('Zmazať z katalógu' + nazovMazanej + '?')) {
         katalog.splice(index, 1);
         localStorage.setItem('easycena_katalog', JSON.stringify(katalog));
         if (typeof oznacZmeneny === 'function') oznacZmeneny('katalog');
         vykresliKatalog();
+        // Zmazaná bola práve upravovaná položka → úpravu zrušíme. Zmazanie INEJ
+        // položky úpravu neruší: pozícia sa hľadá až pri uložení podľa odkazu.
+        if (document.getElementById('katalog-uprava-id').value !== '' && mazana === _upravovanaPolozkaKatalogu) {
+            document.getElementById('zrusit-upravu-btn').click();
+            if (typeof ukazToast === 'function') ukazToast('Upravovaná položka bola zmazaná – úprava zrušená.', 'info');
+        }
     }
 }
 
@@ -3872,6 +3942,13 @@ document.addEventListener('DOMContentLoaded', () => {
 // rozrobenú ponuku, scroll, otvorené tabs.
 function _aktualizujUiPoSync() {
     try {
+        // Rozrobená úprava položky katalógu sa viaže na objekt zo starého poľa.
+        // Po výmene poľa by už nesedela, preto ju zrušíme a oznámime.
+        const upravaEl = document.getElementById('katalog-uprava-id');
+        if (upravaEl && upravaEl.value !== '') {
+            document.getElementById('zrusit-upravu-btn').click();
+            if (typeof ukazToast === 'function') ukazToast('Katalóg sa aktualizoval z Drive – rozrobená úprava položky bola zrušená.', 'info', 5000);
+        }
         katalog = JSON.parse(localStorage.getItem('easycena_katalog')) || [];
         archiv  = JSON.parse(localStorage.getItem('easycena_archiv'))  || [];
         if (typeof nacitajProfil === 'function')        nacitajProfil();
