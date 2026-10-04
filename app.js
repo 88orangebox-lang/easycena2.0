@@ -1552,6 +1552,14 @@ function upravKatalog(index) {
         document.getElementById('katalog-nazov').value = p.nazov;
         if(p.mj) document.getElementById('katalog-mj').value = p.mj;
         document.getElementById('katalog-cena').value = p.cena;
+        // DPH položky do formulára. Predtým sa nenačítala a pri uložení sa potichu
+        // nahradila tým, čo bolo v poli. Stará položka bez DPH ukáže predvolenú
+        // sadzbu z profilu (rovnako ako pri pridávaní novej položky).
+        let profilPreDph = {};
+        try { profilPreDph = JSON.parse(localStorage.getItem('easycena_profil')) || {}; } catch (e) {}
+        document.getElementById('katalog-dph').value = (p.dph !== undefined && p.dph !== null && p.dph !== '')
+            ? p.dph
+            : (profilPreDph.sadzbaDph || '23');
         document.getElementById('katalog-popis').value = p.popis || '';
         if (p.kategoria === 'zariadenie') {
             document.getElementById('btn-ukaz-popis').style.display = p.popis ? 'none' : 'inline-block';
