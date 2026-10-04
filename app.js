@@ -6,7 +6,7 @@ if ('serviceWorker' in navigator) {
 // Verzia aplikácie — zobrazuje sa na konci Nastavení, aby bolo na každom
 // zariadení vidieť, či už beží nová verzia. Pri každom nasadení ju zvýš.
 // Zámerne hneď na začiatku súboru: vypíše sa aj vtedy, keby zvyšok zlyhal.
-const VERZIA_APPKY = '2026-10-05.1';
+const VERZIA_APPKY = '2026-10-05.2';
 document.addEventListener('DOMContentLoaded', () => {
     const verziaEl = document.getElementById('verzia-appky');
     if (verziaEl) verziaEl.textContent = 'Verzia ' + VERZIA_APPKY;
