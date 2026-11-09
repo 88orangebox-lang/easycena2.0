@@ -3513,14 +3513,22 @@ function handleDriveAuthResponse(response) {
             localStorage.setItem('easycena_drive_email', driveUserEmail);
         }
         aktualizujDriveUI();
-        // Po prihlásení skús pull-on-open (ak ešte nebol)
-        if (typeof _skusPullOnOpen === 'function') _skusPullOnOpen();
+        _poPrihlaseniSynchronizuj();
     })
     .catch(err => {
         console.warn('Drive userinfo fetch failed:', err);
         aktualizujDriveUI();
-        if (typeof _skusPullOnOpen === 'function') _skusPullOnOpen();
+        _poPrihlaseniSynchronizuj();
     });
+}
+
+// Po prihlásení: pri prvom prihlásení v relácii pull-on-open. Ak už prebehol
+// (opätovné prihlásenie po vypršaní počas práce), odoslať čakajúce zmeny —
+// inak by ostali čakať až do ďalšej zmeny alebo otvorenia appky.
+function _poPrihlaseniSynchronizuj() {
+    const pullUzBezal = _pullOnOpenSpustenyRaz;
+    if (typeof _skusPullOnOpen === 'function') _skusPullOnOpen();
+    if (pullUzBezal && typeof _lokalCakaNaZalohu === 'function' && _lokalCakaNaZalohu()) _spustiAutoPush();
 }
 
 // Tlačidlo "Prihlásiť sa do Google Drive"
@@ -3606,6 +3614,14 @@ async function driveZalohuj() {
         alert('Nie si prihlásený do Google Drive.');
         return;
     }
+    // Kým beží automatická záloha (napr. hneď po otvorení appky), druhé
+    // nahrávanie by videlo jej súbor ako "cudziu novšiu zálohu" a ukázalo
+    // falošný konflikt so sebou samým.
+    if (_autopushBezi) {
+        if (typeof ukazToast === 'function') ukazToast('☁️ Záloha práve prebieha, chvíľu počkaj…', 'info');
+        return;
+    }
+    _autopushBezi = true;
     const btn = document.getElementById('drive-backup-btn');
     const statusEl = document.getElementById('drive-backup-status');
     if (btn) { btn.disabled = true; btn.textContent = '⏳ Zálohujem…'; }
@@ -3648,6 +3664,8 @@ async function driveZalohuj() {
                     _zobrazKonfliktDialog(cloudData, najnovsi);
                     return;
                 }
+                // Prvá synchronizácia: najprv bezstratovo zlúčiť, potom nahrať výsledok.
+                if (cmp.prvaSynchronizacia) _tichoZlucSCloudom(cloudData, najnovsi);
             }
         }
         if (statusEl) statusEl.textContent = 'Prebieha upload do Google Drive…';
@@ -3697,6 +3715,8 @@ async function driveZalohuj() {
                 driveLogin();
             }
         }
+    } finally {
+        _autopushBezi = false;
     }
 }
 
@@ -4093,7 +4113,7 @@ async function driveZobrazZoznamZaloh() {
         // 3. Listing — zoradené najnovšie hore
         const q = `'${folderId}' in parents and trashed=false and mimeType='application/json'`;
         const fields = 'files(id,name,modifiedTime,description,size)';
-        const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(fields)}&orderBy=modifiedTime desc&pageSize=100`;
+        const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=${encodeURIComponent(fields)}&orderBy=modifiedTime desc&pageSize=300`;
         const resp = await fetch(url, {
             headers: { Authorization: 'Bearer ' + driveAccessToken }
         });
@@ -4257,6 +4277,18 @@ function _posunSyncZnacku(cloudMax) {
     try { _ulozMeta(meta); } catch (e) { console.warn('Značku _sync sa nepodarilo uložiť:', e); }
     return predosla;
 }
+// Bezstratové zlúčenie lokálu s cloudom bez dialógu — pre prvú synchronizáciu
+// zariadenia (nemá zapamätanú identitu). Ponuky aj položky z oboch strán ostanú
+// (rovnaké ako odporúčaná voľba "Spojiť oboje"). Výsledok ostane označený ako
+// čakajúci na zálohu (značka _sync > cloudMax = lastSync) a odošle sa.
+function _tichoZlucSCloudom(cloudData, cloudSubor) {
+    const cloudMax = _maxModifiedAt(cloudData && cloudData._meta && cloudData._meta.modifiedAt);
+    _aplikujZalohu(_zlucData(cloudData));
+    _posunSyncZnacku(cloudMax);
+    _ulozLastSync(cloudMax);
+    _ulozLastSyncSubor(cloudSubor);
+    _aktualizujUiPoSync();
+}
 function _vratSyncZnacku(predosla) {
     try {
         const meta = _nacitajMeta();
@@ -4281,8 +4313,10 @@ function _vratSyncZnacku(predosla) {
 //     naposledy synchronizovali = cloud sa zmenil (aj keď značky nie sú vyššie);
 //   - starší súbor (napr. po ručnom zmazaní najnovšieho) zmenu nespustí;
 //   - zariadenie, ktoré si identitu ešte nikdy nezapamätalo (prvá synchronizácia
-//     po aktualizácii appky alebo iný účet), berie cloud ako zmenený: bez zmien
-//     si zálohu raz ticho stiahne, s neodoslanými zmenami raz dostane dialóg.
+//     po aktualizácii appky, iný účet, staré dáta bez značiek), dostane
+//     prvaSynchronizacia = true: volajúci vtedy NEprepíše lokál cloudom naslepo,
+//     ale bezstratovo zlúči (pozri _tichoZlucSCloudom). Dialóg len ak sa podľa
+//     značiek zmenili obe strany.
 function _porovnajMeta(cloudData, cloudSubor) {
     const localMA = (_nacitajMeta() || {}).modifiedAt || {};
     const cloudMA = (cloudData && cloudData._meta && cloudData._meta.modifiedAt) || {};
@@ -4290,17 +4324,19 @@ function _porovnajMeta(cloudData, cloudSubor) {
     const cloudMax = _maxModifiedAt(cloudMA);
     const lastSync = _nacitajLastSync();
     let cloudZmena = cloudMax > lastSync;
-    if (!cloudZmena && cloudSubor && cloudSubor.id) {
+    let prvaSynchronizacia = false;
+    if (cloudSubor && cloudSubor.id) {
         const ls = _nacitajLastSyncSubor();
         if (!ls) {
-            cloudZmena = true;
-        } else if (ls.id !== cloudSubor.id) {
+            prvaSynchronizacia = true;
+        } else if (!cloudZmena && ls.id !== cloudSubor.id) {
             const ct = Date.parse(cloudSubor.createdTime || '') || 0;
             if (!ls.t || !ct || ct > ls.t) cloudZmena = true;
         }
     }
     return {
         cloudZmenaOdSync: cloudZmena,
+        prvaSynchronizacia: prvaSynchronizacia,
         localZmenaOdSync: localMax > lastSync,
         localMax: localMax,
         cloudMax: cloudMax,
@@ -4352,6 +4388,12 @@ async function _skusPullOnOpen() {
             // KONFLIKT — obe strany sa zmenili od posledného sync-u.
             aktualizujCloudStatus('pending');
             _zobrazKonfliktDialog(cloudData, najnovsi);
+        } else if (cmp.prvaSynchronizacia) {
+            // Prvá synchronizácia tohto zariadenia (po aktualizácii appky):
+            // bezstratovo zlúčiť a výsledok odoslať — nič sa neprepíše naslepo.
+            _tichoZlucSCloudom(cloudData, najnovsi);
+            ukazToast('☁️ Zosúladené so zálohou v Drive', 'info', 3000);
+            _spustiAutoPush();
         } else if (cmp.cloudZmenaOdSync) {
             // Cloud sa zmenil, lokál nie → silent pull + soft reload UI
             _aplikujZalohu(cloudData);
@@ -4378,7 +4420,10 @@ async function _skusPullOnOpen() {
 async function _driveNajdiNajnovsiSubor() {
     const folderId = await _driveZistiPriecinokId();
     const q = `'${folderId}' in parents and trashed=false and mimeType='application/json'`;
-    const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime,createdTime)&orderBy=modifiedTime desc&pageSize=1`;
+    // Poradie podľa času vytvorenia: zálohy sa nikdy neprepisujú, takže je to
+    // poradie nahratí; ručná úprava/premenovanie staršieho súboru v Drive
+    // (mení modifiedTime) ho tak nevydá za najnovší.
+    const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime,createdTime)&orderBy=createdTime desc&pageSize=1`;
     const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + driveAccessToken } });
     if (!resp.ok) {
         const err = new Error(`Drive search failed (${resp.status})`); err.status = resp.status; throw err;
@@ -4418,8 +4463,11 @@ async function _driveVycistiStareZalohy(keepCount = ZALOHY_PONECHAT_MIN) {
         const data = await resp.json();
         const files = data.files || [];
         if (files.length <= keepCount) return;
-        // Čas podľa hodín Googlu (modifiedTime), nie podľa hodín zariadenia.
-        const hranica = Date.now() - ZALOHY_MIN_VEK_MS;
+        // Vek sa meria voči najnovšej zálohe v tom istom zozname — oboje sú
+        // časy Googlu, takže zle nastavené hodiny zariadenia nič nezmažú.
+        const najnovsiCas = Date.parse(files[0].modifiedTime || '');
+        if (!najnovsiCas) return;
+        const hranica = najnovsiCas - ZALOHY_MIN_VEK_MS;
         const naMazanie = files.slice(keepCount).filter(f => {
             const t = Date.parse(f.modifiedTime || '');
             return t && t < hranica;
@@ -4507,6 +4555,8 @@ async function _spustiAutoPush(vynutit) {
                 _autopushBezi = false;
                 return;
             }
+            // Prvá synchronizácia: najprv bezstratovo zlúčiť, potom nahrať výsledok.
+            if (cmp.prvaSynchronizacia) _tichoZlucSCloudom(cloudData, najnovsi);
         }
 
         // 2. Žiaden konflikt → silent push
@@ -4606,6 +4656,11 @@ async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
 
     const dialog = overlay.querySelector('.sync-dialog');
     dialog.innerHTML = '<h3>Synchronizujem…</h3><div class="sync-meta">Prosím počkaj.</div>';
+
+    // Počas riešenia konfliktu nesmie paralelne bežať automatická záloha
+    // (nahrala by zbytočný duplicitný súbor).
+    const zablokovalSomAutoPush = !_autopushBezi;
+    if (zablokovalSomAutoPush) _autopushBezi = true;
 
     let aplikovanieZacate = false;
     let aplikovane = false;
@@ -4717,6 +4772,8 @@ async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
         }
         dialog.innerHTML = '<h3>❌ Chyba</h3><div class="sync-meta">' + _escapeHtml(text) + '</div><button type="button" class="sync-cancel">Zavrieť</button>';
         dialog.querySelector('.sync-cancel').addEventListener('click', () => _zatvorModal(overlay));
+    } finally {
+        if (zablokovalSomAutoPush) _autopushBezi = false;
     }
 }
 
