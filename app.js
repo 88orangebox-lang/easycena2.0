@@ -4543,6 +4543,9 @@ async function _spustiAutoPush(vynutit) {
 
 // === KONFLIKT DIALOG ===
 function _zobrazKonfliktDialog(cloudData, cloudSubor) {
+    // Nikdy dva konfliktné dialógy cez seba (napr. časovač auto-zálohy pri
+    // už otvorenom dialógu).
+    if (document.getElementById('sync-konflikt-overlay')) return;
     const localMeta = _nacitajMeta();
     const cloudDevLabel = (cloudData._meta && cloudData._meta.deviceLabel) || 'iné zariadenie';
     const localDevLabel = (typeof nacitajDeviceLabel === 'function' && nacitajDeviceLabel()) || 'toto zariadenie';
@@ -4563,6 +4566,7 @@ function _zobrazKonfliktDialog(cloudData, cloudSubor) {
 
     const overlay = document.createElement('div');
     overlay.className = 'sync-dialog-overlay';
+    overlay.id = 'sync-konflikt-overlay';
     overlay.innerHTML = `
         <div class="sync-dialog">
             <h3>⚠️ Synchronizácia — konflikt</h3>
@@ -4603,7 +4607,30 @@ async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
     const dialog = overlay.querySelector('.sync-dialog');
     dialog.innerHTML = '<h3>Synchronizujem…</h3><div class="sync-meta">Prosím počkaj.</div>';
 
+    let aplikovanieZacate = false;
+    let aplikovane = false;
     try {
+        // Pred vykonaním voľby overiť, či v Drive medzitým nepribudla novšia
+        // záloha (dialóg mohol byť otvorený dlho). Prvá sieťová operácia je len
+        // čítanie — výpadok siete sa prejaví skôr, než sa lokálne niečo zmení.
+        if (cloudSubor && cloudSubor.id) {
+            const teraz = await _driveNajdiNajnovsiSubor();
+            if (teraz && teraz.id !== cloudSubor.id) {
+                const tTeraz = Date.parse(teraz.createdTime || '') || 0;
+                const tPovodny = Date.parse(cloudSubor.createdTime || '') || 0;
+                if (!tTeraz || !tPovodny || tTeraz > tPovodny) {
+                    const novsie = await _driveStiahniSubor(teraz.id);
+                    if (!novsie || !novsie._meta) {
+                        throw new Error('V Drive pribudla novšia záloha, ktorú sa nepodarilo prečítať. Skús to znova neskôr.');
+                    }
+                    _zatvorModal(overlay);
+                    ukazToast('V Drive medzitým pribudla novšia záloha — vyber prosím znova', 'info', 4000);
+                    _zobrazKonfliktDialog(novsie, teraz);
+                    return;
+                }
+            }
+        }
+
         const cloudMax = _maxModifiedAt(cloudData && cloudData._meta && cloudData._meta.modifiedAt);
 
         if (action === 'local') {
@@ -4632,7 +4659,9 @@ async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
         else throw new Error('Neznáma akcia: ' + action);
 
         // Aplikuj výsledok lokálne
+        aplikovanieZacate = true;
         _aplikujZalohu(finalData);
+        aplikovane = true;
 
         if (action === 'cloud') {
             // Lokál je teraz presne cloudová verzia — nie je čo nahrávať
@@ -4648,8 +4677,13 @@ async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
 
         // Zlúčený stav nahrať späť (aby všetky zariadenia konvergovali na rovnakú
         // verziu). Značka _sync zaručí, že ho ostatné zariadenia spoznajú ako novší.
-        const folderId = await _driveZistiPriecinokId();
+        // Poradie je dôležité: najprv značka, potom "cloud videný". Zlúčený stav
+        // už obsahuje všetko z cloudu; ak nahratie nižšie zlyhá, ostane len
+        // "čakajúca" lokálna zmena a odošle sa pri ďalšom otvorení bez dialógu.
         _posunSyncZnacku(cloudMax);
+        _ulozLastSync(cloudMax);
+        _ulozLastSyncSubor(cloudSubor);
+        const folderId = await _driveZistiPriecinokId();
         const ts = new Date(); const pad = (n) => String(n).padStart(2, '0');
         const filename = `easycena_zaloha_${ts.getFullYear()}-${pad(ts.getMonth() + 1)}-${pad(ts.getDate())}_${pad(ts.getHours())}-${pad(ts.getMinutes())}.json`;
         const novyJson = vytvorDataZalohy(); // už beží nad merged dátami v localStorage
@@ -4667,7 +4701,21 @@ async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
         setTimeout(() => location.reload(), 1500);
     } catch (err) {
         console.error('Konflikt resolution failed:', err);
-        dialog.innerHTML = '<h3>❌ Chyba</h3><div class="sync-meta">' + _escapeHtml(err.message || 'sync zlyhal') + '</div><button type="button" class="sync-cancel">Zavrieť</button>';
+        // Ak sa dáta už (aj čiastočne) zapísali, prekresliť zoznamy podľa
+        // skutočného stavu — inak by tlačidlá mierili na staré poradie.
+        if (aplikovanieZacate) {
+            try { _aktualizujUiPoSync(); } catch (e) { /* _aktualizujUiPoSync má vlastnú poistku */ }
+        }
+        let text;
+        if (aplikovane) {
+            text = 'Zlúčené na tomto zariadení. Nahratie do Drive zlyhalo — dokončí sa pri ďalšej synchronizácii (napr. pri ďalšom otvorení appky).';
+            aktualizujCloudStatus('pending');
+        } else if (aplikovanieZacate) {
+            text = 'Zápis do zariadenia sa nepodaril celý (možno je plná pamäť prehliadača). Nič nenahrávaj a obnov stránku. Detail: ' + (err.message || '');
+        } else {
+            text = err.message || 'sync zlyhal';
+        }
+        dialog.innerHTML = '<h3>❌ Chyba</h3><div class="sync-meta">' + _escapeHtml(text) + '</div><button type="button" class="sync-cancel">Zavrieť</button>';
         dialog.querySelector('.sync-cancel').addEventListener('click', () => _zatvorModal(overlay));
     }
 }
