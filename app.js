@@ -3908,6 +3908,8 @@ function oznacZmeneny(typ) {
 function aktualizujCloudStatus(stav) {
     const el = document.getElementById('cloud-status');
     if (!el) return;
+    // Fajka "synchronizované" len vtedy, keď naozaj nič nečaká na zálohu.
+    if (stav === 'ok' && typeof _lokalCakaNaZalohu === 'function' && _lokalCakaNaZalohu()) stav = 'pending';
     el.classList.remove('ok', 'pending', 'busy', 'error', 'expired', 'logged-out');
     if (stav === 'expired') {
         el.textContent = '🔒 Nesync.';
@@ -3923,7 +3925,7 @@ function aktualizujCloudStatus(stav) {
         el.classList.add('busy');
     } else if (stav === 'pending') {
         el.textContent = '☁️ ⏳';
-        el.title = 'Auto-záloha sa pripravuje (do 10 min). Klikni pre Nastavenia.';
+        el.title = 'Zmeny čakajú na zálohu do Drive. Klikni pre Nastavenia.';
         el.classList.add('pending');
     } else if (stav === 'error') {
         el.textContent = '☁️ ⚠️';
@@ -4306,9 +4308,13 @@ function _porovnajMeta(cloudData, cloudSubor) {
     };
 }
 
-// Pri prvom otvorení appky stiahne najnovšiu zálohu z Drive a ak má
-// novšie zmeny než lokál, automaticky ich aplikuje (toast + reload).
-// Žiadny dialog na štarte — predpokladáme, že lokál nemá pending zmeny.
+// Pri prvom otvorení appky (a po prihlásení) porovná lokál s najnovšou
+// zálohou v Drive:
+//   - zmenil sa len cloud → ticho stiahne (toast + prekreslenie),
+//   - zmenili sa obe strany → dialóg o konflikte,
+//   - zmenil sa len lokál (napr. appka sa zavrela skôr, než prebehla záloha)
+//     → hneď odošle cez _spustiAutoPush (s kontrolou cloudu),
+//   - nič → hotovo.
 async function _skusPullOnOpen() {
     if (_pullOnOpenSpustenyRaz) return;
     _pullOnOpenSpustenyRaz = true;
@@ -4317,10 +4323,28 @@ async function _skusPullOnOpen() {
     try {
         aktualizujCloudStatus('pulling');
         const najnovsi = await _driveNajdiNajnovsiSubor();
-        if (!najnovsi) { aktualizujCloudStatus('ok'); return; }
+        if (!najnovsi) {
+            // Drive je prázdny: ak sú tu dáta, prvá záloha sa vytvorí hneď.
+            if (_lokalCakaNaZalohu() || katalog.length || archiv.length) _spustiAutoPush(true);
+            else aktualizujCloudStatus('ok');
+            return;
+        }
+
+        // Najnovší súbor je ten, s ktorým sme zosynchronizovaní → cloud sa
+        // nezmenil; netreba ho sťahovať (šetrí dáta pri každom otvorení).
+        const ls = _nacitajLastSyncSubor();
+        if (ls && ls.id === najnovsi.id) {
+            if (_lokalCakaNaZalohu()) _spustiAutoPush();
+            else aktualizujCloudStatus('ok');
+            return;
+        }
 
         const cloudData = await _driveStiahniSubor(najnovsi.id);
-        if (!cloudData || !cloudData._meta) { aktualizujCloudStatus('ok'); return; }
+        if (!cloudData || !cloudData._meta) {
+            if (_lokalCakaNaZalohu()) _spustiAutoPush();
+            else aktualizujCloudStatus('ok');
+            return;
+        }
 
         const cmp = _porovnajMeta(cloudData, najnovsi);
 
@@ -4338,6 +4362,9 @@ async function _skusPullOnOpen() {
             _aktualizujUiPoSync();
             ukazToast('☁️ Stiahnuté novšie zmeny ' + odKoho, 'info', 3000);
             aktualizujCloudStatus('ok');
+        } else if (cmp.localZmenaOdSync) {
+            // Zmenil sa len lokál — odoslať hneď, nečakať na ďalšiu zmenu.
+            _spustiAutoPush();
         } else {
             aktualizujCloudStatus('ok');
         }
@@ -4422,13 +4449,18 @@ const AUTOPUSH_DEBOUNCE_MS = 10 * 60 * 1000;  // 10 min ticha = upload
 const AUTOPUSH_MAX_WAIT_MS = 60 * 60 * 1000;  // 1h poistka pri trvalej činnosti
 let _autopushDebounceTimer = null;
 let _autopushMaxWaitTimer = null;
-let _autopushPending = false;
 let _autopushBezi = false;
+
+// Čaká niečo na zálohu? Odvodené z uložených značiek (nie z pamäte stránky),
+// takže to prežije zavretie appky: lokálne zmeny sú novšie než posledná
+// synchronizácia. "Zmaže" sa samo až úspešným nahratím (posunie lastSync).
+function _lokalCakaNaZalohu() {
+    return _maxModifiedAt((_nacitajMeta() || {}).modifiedAt) > _nacitajLastSync();
+}
 
 // Volaná z oznacZmeneny() — naštartuje debounce timer.
 function _naplanujAutoPush() {
-    if (!driveAccessToken) return; // neprihlásený
-    _autopushPending = true;
+    if (!driveAccessToken) return; // neprihlásený — zmena čaká, odošle sa po prihlásení/otvorení
     clearTimeout(_autopushDebounceTimer);
     _autopushDebounceTimer = setTimeout(_spustiAutoPush, AUTOPUSH_DEBOUNCE_MS);
     if (!_autopushMaxWaitTimer) {
@@ -4437,24 +4469,30 @@ function _naplanujAutoPush() {
     aktualizujCloudStatus('pending');
 }
 
-// Spustí sa keď debounce alebo max-wait timer vyprší.
-async function _spustiAutoPush() {
+// Spustí sa keď debounce alebo max-wait timer vyprší, a pri otvorení appky,
+// ak lokálne niečo čaká. vynutit = nahrať aj bez lokálnej zmeny (prvé
+// prihlásenie do prázdneho Drive s dátami, ktoré ešte nemajú značky).
+// Nahráva sa VŽDY cez kontrolu cloudu nižšie — nikdy naslepo.
+async function _spustiAutoPush(vynutit) {
     clearTimeout(_autopushDebounceTimer);
     clearTimeout(_autopushMaxWaitTimer);
     _autopushDebounceTimer = null;
     _autopushMaxWaitTimer = null;
-    if (!_autopushPending) return;
+    if (!vynutit && !_lokalCakaNaZalohu()) return;
     if (!driveAccessToken) return;
     if (_autopushBezi) return;
     _autopushBezi = true;
-    _autopushPending = false;
     aktualizujCloudStatus('pushing');
 
     try {
         // 1. Najprv pull — má cloud novšie zmeny než my máme známe?
         const najnovsi = await _driveNajdiNajnovsiSubor();
         let cloudData = null;
-        if (najnovsi) {
+        // Najnovší súbor je ten, s ktorým sme zosynchronizovaní (súbory sa
+        // nikdy neprepisujú) → cloud sa nezmenil, netreba ho sťahovať.
+        const ls = _nacitajLastSyncSubor();
+        const cloudBezZmeny = najnovsi && ls && ls.id === najnovsi.id;
+        if (najnovsi && !cloudBezZmeny) {
             cloudData = await _driveStiahniSubor(najnovsi.id);
         }
 
@@ -4489,9 +4527,15 @@ async function _spustiAutoPush() {
         _driveVycistiStareZalohy();
     } catch (err) {
         console.warn('Auto-push failed:', err);
-        aktualizujCloudStatus('error');
-        ukazToast('⚠️ Auto-záloha zlyhala — skús neskôr cez "Zálohovať teraz"', 'error', 4000);
-        // Pri 401 nech sa pri ďalšom pokuse riešia tokeny — silent reauth pri ďalšom load-e
+        // Zmeny ostávajú označené ako čakajúce — odošlú sa pri ďalšej zmene
+        // alebo pri ďalšom otvorení appky.
+        if (err && err.status === 401) {
+            aktualizujCloudStatus('expired');
+            ukazToast('🔒 Prihlásenie do Google Drive vypršalo — zmeny čakajú na zálohu. Klikni na „Nesync.“ hore.', 'error', 6000);
+        } else {
+            aktualizujCloudStatus('error');
+            ukazToast('⚠️ Auto-záloha zlyhala — zmeny čakajú, skúsim znova. Hneď: „Zálohovať teraz“.', 'error', 4000);
+        }
     } finally {
         _autopushBezi = false;
     }
@@ -4757,6 +4801,10 @@ async function _stiahniAObnovZoDrive(overlay, fileId, fileName) {
         _aplikujZalohu(data);
         // Sync sa stal — od teraz lokál reflektuje cloud verziu
         _ulozLastSync(_maxModifiedAt((_nacitajMeta() || {}).modifiedAt));
+        // Identitu zabudnúť: správanie po obnove ostáva rovnaké ako doteraz
+        // (pri ďalšom otvorení sa porovná s najnovšou zálohou). Trvalú obnovu
+        // staršej zálohy rieši samostatná oprava (kolo 4).
+        localStorage.removeItem('easycena_last_sync_file');
 
         if (typeof ukazToast === 'function') ukazToast('☁️ Záloha obnovená — aplikácia sa reštartuje', 'success');
         _zatvorModal(overlay);
