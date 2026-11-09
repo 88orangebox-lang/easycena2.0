@@ -4388,14 +4388,18 @@ async function _skusPullOnOpen() {
             // KONFLIKT — obe strany sa zmenili od posledného sync-u.
             aktualizujCloudStatus('pending');
             _zobrazKonfliktDialog(cloudData, najnovsi);
-        } else if (cmp.prvaSynchronizacia) {
-            // Prvá synchronizácia tohto zariadenia (po aktualizácii appky):
-            // bezstratovo zlúčiť a výsledok odoslať — nič sa neprepíše naslepo.
+        } else if (cmp.prvaSynchronizacia && (cmp.localZmenaOdSync || (cmp.lastSync === 0 && (katalog.length || archiv.length)))) {
+            // Prvá synchronizácia tohto zariadenia a má vlastné neodoslané dáta
+            // (alebo dáta, ktoré nikdy neboli v tomto Drive): bezstratovo zlúčiť
+            // a výsledok odoslať — nič sa neprepíše naslepo a nevznikne dialóg,
+            // v ktorom by sa dalo omylom zvoliť "Stiahnuť cloud verziu".
             _tichoZlucSCloudom(cloudData, najnovsi);
             ukazToast('☁️ Zosúladené so zálohou v Drive', 'info', 3000);
             _spustiAutoPush();
-        } else if (cmp.cloudZmenaOdSync) {
-            // Cloud sa zmenil, lokál nie → silent pull + soft reload UI
+        } else if (cmp.cloudZmenaOdSync || cmp.prvaSynchronizacia) {
+            // Cloud sa zmenil (alebo prvá synchronizácia bez vlastných zmien),
+            // lokál nie → čisté stiahnutie: rešpektuje zmazania aj profil z
+            // iných zariadení a nič zbytočne nenahráva.
             _aplikujZalohu(cloudData);
             _ulozLastSync(cmp.cloudMax);
             _ulozLastSyncSubor(najnovsi);
@@ -4807,6 +4811,11 @@ function _zlucData(cloudData) {
         if (cloudData.logo)   merged.logo   = cloudData.logo;
         if (cloudData.podpis) merged.podpis = cloudData.podpis;
     }
+    // Čo lokál vôbec nemá (napr. nové zariadenie), prevezmeme z cloudu bez
+    // ohľadu na značky — inak by zlúčenie nechalo zariadenie bez profilu.
+    if (!merged.profil && cloudData.profil) merged.profil = cloudData.profil;
+    if (!merged.logo && cloudData.logo)     merged.logo   = cloudData.logo;
+    if (!merged.podpis && cloudData.podpis) merged.podpis = cloudData.podpis;
 
     // Archív: per-record podľa modifiedAt (s fallback na _meta.modifiedAt.archiv pre staré záznamy)
     merged.archiv = _zlucArchiv(
