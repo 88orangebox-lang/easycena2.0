@@ -3612,19 +3612,40 @@ async function driveZalohuj() {
     if (statusEl) statusEl.textContent = 'Kontrolujem cloud…';
     aktualizujCloudStatus('pushing');
 
+    // Pre prípad zlyhania: ak lokál pred pokusom nečakal na zálohu, vrátime
+    // značku _sync späť (inak by zariadenie vyzeralo, že má neodoslané zmeny).
+    let predoslaZnacka;
+    let znackaPosunuta = false;
+    let lokalCakalPred = false;
     try {
+        lokalCakalPred = _maxModifiedAt((_nacitajMeta() || {}).modifiedAt) > _nacitajLastSync();
+
         // 0. Pull-pred-push — zmenil sa cloud od posledného sync-u? Ak áno,
         // otvor konflikt dialog namiesto slepého prepísania.
         const najnovsi = await _driveNajdiNajnovsiSubor();
+
+        // Nie je čo zálohovať: najnovší súbor v Drive je ten, s ktorým sme
+        // zosynchronizovaní, a lokálne nič nečaká → nevytvárame rovnaký súbor.
+        const ls = _nacitajLastSyncSubor();
+        if (najnovsi && ls && ls.id === najnovsi.id && !lokalCakalPred) {
+            if (btn) { btn.disabled = false; btn.textContent = '📤 Zálohovať teraz'; }
+            if (statusEl) statusEl.textContent = '✅ Všetko je už zálohované';
+            aktualizujCloudStatus('ok');
+            if (typeof ukazToast === 'function') ukazToast('☁️ Všetko je už zálohované', 'success');
+            return;
+        }
+
+        let cloudMax = 0;
         if (najnovsi) {
             const cloudData = await _driveStiahniSubor(najnovsi.id);
             if (cloudData && cloudData._meta) {
-                const cmp = _porovnajMeta(cloudData);
+                const cmp = _porovnajMeta(cloudData, najnovsi);
+                cloudMax = cmp.cloudMax;
                 if (cmp.cloudZmenaOdSync) {
                     if (btn) { btn.disabled = false; btn.textContent = '📤 Zálohovať teraz'; }
                     if (statusEl) statusEl.textContent = 'V Drive sú novšie zmeny — vyber akciu v dialógu';
                     aktualizujCloudStatus('pending');
-                    _zobrazKonfliktDialog(cloudData);
+                    _zobrazKonfliktDialog(cloudData, najnovsi);
                     return;
                 }
             }
@@ -3634,22 +3655,28 @@ async function driveZalohuj() {
         // 1. Nájdi alebo vytvor priečinok EasyCena_zalohy
         const folderId = await _driveZistiPriecinokId();
 
-        // 2. Priprav JSON dáta z localStorage (existujúca funkcia)
+        // 2. Značka _sync — nová záloha bude pre ostatné zariadenia rozpoznateľne novšia
+        predoslaZnacka = _posunSyncZnacku(cloudMax);
+        znackaPosunuta = true;
+
+        // 3. Priprav JSON dáta z localStorage (existujúca funkcia)
         const dataJson = vytvorDataZalohy();
 
-        // 3. Vytvor názov súboru s timestampom: easycena_zaloha_2026-04-28_20-42.json
+        // 4. Vytvor názov súboru s timestampom: easycena_zaloha_2026-04-28_20-42.json
         const ts = new Date();
         const pad = (n) => String(n).padStart(2, '0');
         const filename = `easycena_zaloha_${ts.getFullYear()}-${pad(ts.getMonth() + 1)}-${pad(ts.getDate())}_${pad(ts.getHours())}-${pad(ts.getMinutes())}.json`;
 
-        // 4. Upload
+        // 5. Upload
         const localMaxPredPush = _maxModifiedAt((_nacitajMeta() || {}).modifiedAt);
-        await _driveUploadJsonSubor(folderId, filename, dataJson);
+        const nahrany = await _driveUploadJsonSubor(folderId, filename, dataJson);
+        znackaPosunuta = false;
 
-        // 5. Ulož timestamp poslednej zálohy a sync timestamp pre konflikt detekciu
+        // 6. Ulož timestamp poslednej zálohy, sync timestamp a identitu nahratého súboru
         const teraz = Date.now();
         localStorage.setItem('easycena_drive_last_backup', String(teraz));
         _ulozLastSync(localMaxPredPush);
+        _ulozLastSyncSubor(nahrany);
 
         if (btn) { btn.disabled = false; btn.textContent = '📤 Zálohovať teraz'; }
         aktualizujDriveZalohaStatus();
@@ -3660,6 +3687,7 @@ async function driveZalohuj() {
         _driveVycistiStareZalohy();
     } catch (err) {
         console.error('Drive zaloha failed:', err);
+        if (znackaPosunuta && !lokalCakalPred) _vratSyncZnacku(predoslaZnacka);
         if (btn) { btn.disabled = false; btn.textContent = '📤 Zálohovať teraz'; }
         if (statusEl) statusEl.textContent = '❌ Chyba: ' + (err.message || 'záloha zlyhala');
         aktualizujCloudStatus('error');
@@ -3782,7 +3810,9 @@ async function _driveUploadJsonSubor(folderId, filename, dataJson) {
         dataJson +
         closeDelim;
 
-    const resp = await fetch(`${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name`, {
+    // createdTime = čas vytvorenia podľa hodín Googlu — slúži na rozpoznanie,
+    // či je súbor v Drive novší než ten, s ktorým sme naposledy synchronizovali.
+    const resp = await fetch(`${DRIVE_UPLOAD_BASE}/files?uploadType=multipart&fields=id,name,createdTime`, {
         method: 'POST',
         headers: {
             Authorization: 'Bearer ' + driveAccessToken,
@@ -3842,9 +3872,12 @@ document.addEventListener('DOMContentLoaded', () => {
 // SYNC META — modifiedAt timestampy pre katalog/profil/archiv
 // =====================================================
 // easycena_meta = {
-//   modifiedAt: { katalog: ms, profil: ms, archiv: ms },
+//   modifiedAt: { katalog: ms, profil: ms, archiv: ms, _sync: ms },
 //   deviceLabel: '...'   // duplikát z easycena_device_label, pre zálohu
 // }
+// _sync nie je typ dát: je to poradová značka poslednej nahratej zálohy.
+// Vďaka nej je každá nová záloha pre ostatné zariadenia rozpoznateľne
+// novšia (aj staré verzie appky, lebo berú maximum zo všetkých hodnôt).
 function _nacitajMeta() {
     try {
         return JSON.parse(localStorage.getItem('easycena_meta')) || { modifiedAt: {} };
@@ -3859,7 +3892,10 @@ function _ulozMeta(meta) {
 function oznacZmeneny(typ) {
     const meta = _nacitajMeta();
     if (!meta.modifiedAt) meta.modifiedAt = {};
-    meta.modifiedAt[typ] = Date.now();
+    // Značka zmeny musí byť vždy väčšia než posledná synchronizácia — aj keď
+    // hodiny tohto zariadenia meškajú. Inak by sa zmena netvárila ako zmena
+    // a pri ďalšom otvorení by ju tiché stiahnutie z Drive prepísalo.
+    meta.modifiedAt[typ] = Math.max(Date.now(), _nacitajLastSync() + 1, _maxModifiedAt(meta.modifiedAt) + 1);
     _ulozMeta(meta);
     // Auto-push: ak je užívateľ prihlásený do Drive, naplánuj synchronizáciu
     if (typeof _naplanujAutoPush === 'function') _naplanujAutoPush();
@@ -4178,6 +4214,57 @@ function _ulozLastSync(ms) {
     localStorage.setItem('easycena_last_sync_ms', String(ms || 0));
 }
 
+// Identita súboru v Drive, s ktorým sa toto zariadenie naposledy zosynchronizovalo
+// (nahralo ho alebo stiahlo): { id, t: createdTime v ms podľa Googlu, f: id priečinka }.
+// Samotné porovnanie časov nestačí: po vyriešení konfliktu na inom zariadení
+// nemusí mať nová záloha vyššie maximum značiek, než je tu lastSync (SYNC-1).
+// Vráti null, ak záznam chýba, je poškodený alebo patrí inému priečinku/účtu.
+function _nacitajLastSyncSubor() {
+    try {
+        const z = JSON.parse(localStorage.getItem('easycena_last_sync_file'));
+        if (!z || !z.id) return null;
+        if (z.f !== localStorage.getItem('easycena_drive_folder_id')) return null;
+        return z;
+    } catch (e) {
+        return null;
+    }
+}
+function _ulozLastSyncSubor(subor) {
+    if (!subor || !subor.id) return;
+    try {
+        localStorage.setItem('easycena_last_sync_file', JSON.stringify({
+            id: subor.id,
+            t: Date.parse(subor.createdTime || '') || 0,
+            f: localStorage.getItem('easycena_drive_folder_id')
+        }));
+    } catch (e) {
+        console.warn('Uloženie identity synchronizovaného súboru zlyhalo:', e);
+    }
+}
+
+// Pred nahratím zálohy posunie pomocnú značku _sync nad všetko, čo poznáme
+// (lokálne zmeny, poslednú synchronizáciu aj najnovšiu zálohu v cloude).
+// Časy jednotlivých typov sa nemenia, takže pravidlá zlučovania ostávajú presné.
+// Vráti predošlú hodnotu (na vrátenie, ak nahratie zlyhá). Pri plnom úložisku
+// pokračuje bez značky — zálohu do Drive to nezablokuje.
+function _posunSyncZnacku(cloudMax) {
+    const meta = _nacitajMeta();
+    if (!meta.modifiedAt) meta.modifiedAt = {};
+    const predosla = meta.modifiedAt._sync;
+    meta.modifiedAt._sync = Math.max(Date.now(), _nacitajLastSync() + 1, (cloudMax || 0) + 1, _maxModifiedAt(meta.modifiedAt) + 1);
+    try { _ulozMeta(meta); } catch (e) { console.warn('Značku _sync sa nepodarilo uložiť:', e); }
+    return predosla;
+}
+function _vratSyncZnacku(predosla) {
+    try {
+        const meta = _nacitajMeta();
+        if (!meta.modifiedAt) return;
+        if (predosla === undefined) delete meta.modifiedAt._sync;
+        else meta.modifiedAt._sync = predosla;
+        _ulozMeta(meta);
+    } catch (e) { /* bez značky sa správanie len vráti k pôvodnému */ }
+}
+
 // Porovnanie cloud vs lokálne meta voči lastSync timestampu.
 //   cloudZmenaOdSync = cloud má novšie zmeny než som naposledy synchronizoval
 //   localZmenaOdSync = lokál má novšie zmeny než som naposledy synchronizoval
@@ -4187,14 +4274,31 @@ function _ulozLastSync(ms) {
 //   ani jedno        = nič netreba
 // Bez lastSync (po inštalácii / clear cache, lastSync=0) sa porovnáva
 // voči "od počiatku" — čokoľvek > 0 je zmena.
-function _porovnajMeta(cloudData) {
+// cloudSubor (záznam súboru z Drive) pridáva porovnanie podľa identity:
+//   - iný a podľa hodín Googlu NESKÔR vytvorený súbor než ten, s ktorým sme
+//     naposledy synchronizovali = cloud sa zmenil (aj keď značky nie sú vyššie);
+//   - starší súbor (napr. po ručnom zmazaní najnovšieho) zmenu nespustí;
+//   - zariadenie, ktoré si identitu ešte nikdy nezapamätalo (prvá synchronizácia
+//     po aktualizácii appky alebo iný účet), berie cloud ako zmenený: bez zmien
+//     si zálohu raz ticho stiahne, s neodoslanými zmenami raz dostane dialóg.
+function _porovnajMeta(cloudData, cloudSubor) {
     const localMA = (_nacitajMeta() || {}).modifiedAt || {};
     const cloudMA = (cloudData && cloudData._meta && cloudData._meta.modifiedAt) || {};
     const localMax = _maxModifiedAt(localMA);
     const cloudMax = _maxModifiedAt(cloudMA);
     const lastSync = _nacitajLastSync();
+    let cloudZmena = cloudMax > lastSync;
+    if (!cloudZmena && cloudSubor && cloudSubor.id) {
+        const ls = _nacitajLastSyncSubor();
+        if (!ls) {
+            cloudZmena = true;
+        } else if (ls.id !== cloudSubor.id) {
+            const ct = Date.parse(cloudSubor.createdTime || '') || 0;
+            if (!ls.t || !ct || ct > ls.t) cloudZmena = true;
+        }
+    }
     return {
-        cloudZmenaOdSync: cloudMax > lastSync,
+        cloudZmenaOdSync: cloudZmena,
         localZmenaOdSync: localMax > lastSync,
         localMax: localMax,
         cloudMax: cloudMax,
@@ -4218,16 +4322,17 @@ async function _skusPullOnOpen() {
         const cloudData = await _driveStiahniSubor(najnovsi.id);
         if (!cloudData || !cloudData._meta) { aktualizujCloudStatus('ok'); return; }
 
-        const cmp = _porovnajMeta(cloudData);
+        const cmp = _porovnajMeta(cloudData, najnovsi);
 
         if (cmp.cloudZmenaOdSync && cmp.localZmenaOdSync) {
             // KONFLIKT — obe strany sa zmenili od posledného sync-u.
             aktualizujCloudStatus('pending');
-            _zobrazKonfliktDialog(cloudData);
+            _zobrazKonfliktDialog(cloudData, najnovsi);
         } else if (cmp.cloudZmenaOdSync) {
             // Cloud sa zmenil, lokál nie → silent pull + soft reload UI
             _aplikujZalohu(cloudData);
             _ulozLastSync(cmp.cloudMax);
+            _ulozLastSyncSubor(najnovsi);
             const odKoho = (cloudData._meta.deviceLabel) ? ('zo zariadenia ' + cloudData._meta.deviceLabel) : 'z cloudu';
             // Smart reload: re-render UI bez stratiti rozrobenej ponuky/scrollu
             _aktualizujUiPoSync();
@@ -4246,7 +4351,7 @@ async function _skusPullOnOpen() {
 async function _driveNajdiNajnovsiSubor() {
     const folderId = await _driveZistiPriecinokId();
     const q = `'${folderId}' in parents and trashed=false and mimeType='application/json'`;
-    const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime)&orderBy=modifiedTime desc&pageSize=1`;
+    const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,name,modifiedTime,createdTime)&orderBy=modifiedTime desc&pageSize=1`;
     const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + driveAccessToken } });
     if (!resp.ok) {
         const err = new Error(`Drive search failed (${resp.status})`); err.status = resp.status; throw err;
@@ -4353,12 +4458,14 @@ async function _spustiAutoPush() {
             cloudData = await _driveStiahniSubor(najnovsi.id);
         }
 
+        let cloudMax = 0;
         if (cloudData && cloudData._meta) {
-            const cmp = _porovnajMeta(cloudData);
+            const cmp = _porovnajMeta(cloudData, najnovsi);
+            cloudMax = cmp.cloudMax;
             if (cmp.cloudZmenaOdSync) {
                 // Cloud sa zmenil od posledného sync-u — push by ho prepísal.
                 aktualizujCloudStatus('pending');
-                _zobrazKonfliktDialog(cloudData);
+                _zobrazKonfliktDialog(cloudData, najnovsi);
                 _autopushBezi = false;
                 return;
             }
@@ -4366,12 +4473,14 @@ async function _spustiAutoPush() {
 
         // 2. Žiaden konflikt → silent push
         const folderId = await _driveZistiPriecinokId();
+        _posunSyncZnacku(cloudMax);
         const dataJson = vytvorDataZalohy();
         const localMaxPredPush = _maxModifiedAt((_nacitajMeta() || {}).modifiedAt);
         const ts = new Date(); const pad = (n) => String(n).padStart(2, '0');
         const filename = `easycena_zaloha_${ts.getFullYear()}-${pad(ts.getMonth() + 1)}-${pad(ts.getDate())}_${pad(ts.getHours())}-${pad(ts.getMinutes())}.json`;
-        await _driveUploadJsonSubor(folderId, filename, dataJson);
+        const nahrany = await _driveUploadJsonSubor(folderId, filename, dataJson);
         _ulozLastSync(localMaxPredPush);
+        _ulozLastSyncSubor(nahrany);
         localStorage.setItem('easycena_drive_last_backup', String(Date.now()));
         aktualizujDriveZalohaStatus();
         aktualizujCloudStatus('ok');
@@ -4389,7 +4498,7 @@ async function _spustiAutoPush() {
 }
 
 // === KONFLIKT DIALOG ===
-function _zobrazKonfliktDialog(cloudData) {
+function _zobrazKonfliktDialog(cloudData, cloudSubor) {
     const localMeta = _nacitajMeta();
     const cloudDevLabel = (cloudData._meta && cloudData._meta.deviceLabel) || 'iné zariadenie';
     const localDevLabel = (typeof nacitajDeviceLabel === 'function' && nacitajDeviceLabel()) || 'toto zariadenie';
@@ -4427,7 +4536,7 @@ function _zobrazKonfliktDialog(cloudData) {
             </button>
             <button type="button" class="sync-option" data-action="local">
                 <div class="sync-option-title">💻 Použiť lokálne</div>
-                <div class="sync-option-desc">Cloud sa prepíše dátami z tohto zariadenia.</div>
+                <div class="sync-option-desc">Cloud sa prepíše dátami z tohto zariadenia. Zmeny z iných zariadení, ktoré tu nie sú, sa odstránia zo VŠETKÝCH zariadení (ostanú len v starších zálohách v Drive).</div>
             </button>
             <button type="button" class="sync-cancel">Rozhodnúť neskôr</button>
         </div>
@@ -4435,26 +4544,36 @@ function _zobrazKonfliktDialog(cloudData) {
     overlay.querySelector('.sync-cancel').addEventListener('click', () => _zatvorModal(overlay));
     overlay.addEventListener('click', (e) => { if (e.target === overlay) _zatvorModal(overlay); });
     overlay.querySelectorAll('.sync-option').forEach(btn => {
-        btn.addEventListener('click', () => _vyriesKonflikt(btn.dataset.action, cloudData, overlay));
+        btn.addEventListener('click', () => _vyriesKonflikt(btn.dataset.action, cloudData, overlay, cloudSubor));
     });
     document.body.appendChild(overlay);
 }
 
-async function _vyriesKonflikt(action, cloudData, overlay) {
+async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
+    // "Použiť lokálne" naozaj odstráni zmeny z iných zariadení zo všetkých
+    // zariadení — preto výslovné potvrdenie. Pri "Zrušiť" okno ostáva otvorené.
+    if (action === 'local' && !confirm('Použiť lokálne dáta?\n\nZmeny z iných zariadení, ktoré na tomto zariadení nie sú, sa odstránia zo VŠETKÝCH zariadení. Ostanú len v starších zálohách v Drive.\n\nAk si nie si istý, zvoľ radšej „Spojiť oboje“.')) {
+        return;
+    }
+
     const dialog = overlay.querySelector('.sync-dialog');
     dialog.innerHTML = '<h3>Synchronizujem…</h3><div class="sync-meta">Prosím počkaj.</div>';
 
     try {
+        const cloudMax = _maxModifiedAt(cloudData && cloudData._meta && cloudData._meta.modifiedAt);
+
         if (action === 'local') {
             // Push lokálnu verziu späť do cloudu, lokál sa nemení
             const folderId = await _driveZistiPriecinokId();
+            _posunSyncZnacku(cloudMax);
             const dataJson = vytvorDataZalohy();
             const localMaxPredPush = _maxModifiedAt((_nacitajMeta() || {}).modifiedAt);
             const ts = new Date(); const pad = (n) => String(n).padStart(2, '0');
             const filename = `easycena_zaloha_${ts.getFullYear()}-${pad(ts.getMonth() + 1)}-${pad(ts.getDate())}_${pad(ts.getHours())}-${pad(ts.getMinutes())}.json`;
-            await _driveUploadJsonSubor(folderId, filename, dataJson);
+            const nahrany = await _driveUploadJsonSubor(folderId, filename, dataJson);
             localStorage.setItem('easycena_drive_last_backup', String(Date.now()));
             _ulozLastSync(localMaxPredPush);
+            _ulozLastSyncSubor(nahrany);
             aktualizujDriveZalohaStatus();
             aktualizujCloudStatus('ok');
             _zatvorModal(overlay);
@@ -4471,15 +4590,30 @@ async function _vyriesKonflikt(action, cloudData, overlay) {
         // Aplikuj výsledok lokálne
         _aplikujZalohu(finalData);
 
-        // Push merged/cloud stav späť (aby všetky zariadenia konvergovali na rovnakú verziu)
+        if (action === 'cloud') {
+            // Lokál je teraz presne cloudová verzia — nie je čo nahrávať
+            // (predtým sa nahral zbytočný rovnaký súbor).
+            _ulozLastSync(cloudMax);
+            _ulozLastSyncSubor(cloudSubor);
+            aktualizujCloudStatus('ok');
+            _zatvorModal(overlay);
+            ukazToast('☁️ Stiahnuté z cloudu — reštartujem', 'success', 1500);
+            setTimeout(() => location.reload(), 1500);
+            return;
+        }
+
+        // Zlúčený stav nahrať späť (aby všetky zariadenia konvergovali na rovnakú
+        // verziu). Značka _sync zaručí, že ho ostatné zariadenia spoznajú ako novší.
         const folderId = await _driveZistiPriecinokId();
+        _posunSyncZnacku(cloudMax);
         const ts = new Date(); const pad = (n) => String(n).padStart(2, '0');
         const filename = `easycena_zaloha_${ts.getFullYear()}-${pad(ts.getMonth() + 1)}-${pad(ts.getDate())}_${pad(ts.getHours())}-${pad(ts.getMinutes())}.json`;
         const novyJson = vytvorDataZalohy(); // už beží nad merged dátami v localStorage
         const localMaxPoApply = _maxModifiedAt((_nacitajMeta() || {}).modifiedAt);
-        await _driveUploadJsonSubor(folderId, filename, novyJson);
+        const nahrany = await _driveUploadJsonSubor(folderId, filename, novyJson);
         localStorage.setItem('easycena_drive_last_backup', String(Date.now()));
         _ulozLastSync(localMaxPoApply);
+        _ulozLastSyncSubor(nahrany);
         aktualizujCloudStatus('ok');
 
         _zatvorModal(overlay);
