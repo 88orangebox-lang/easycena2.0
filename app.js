@@ -4289,6 +4289,31 @@ function _tichoZlucSCloudom(cloudData, cloudSubor) {
     _ulozLastSyncSubor(cloudSubor);
     _aktualizujUiPoSync();
 }
+// Je najnovšia záloha v Drive podľa značiek ponúk a katalógu staršia než dáta
+// v tomto zariadení? (Profil zámerne nie — tam by rozdielne hodiny zariadení
+// mohli uprednostniť staršiu verziu.)
+function _cloudStarsiPodlaDat(cloudData) {
+    const l = (_nacitajMeta() || {}).modifiedAt || {};
+    const c = (cloudData && cloudData._meta && cloudData._meta.modifiedAt) || {};
+    return Math.max(c.archiv || 0, c.katalog || 0) < Math.max(l.archiv || 0, l.katalog || 0);
+}
+
+// Pred prvým čistým stiahnutím po aktualizácii appky odložiť lokálny archív
+// a katalóg (len raz, len lokálne). Poistka pre ponuky, ktoré stará verzia
+// nechala len na jednom zariadení — dajú sa potom ručne dohľadať.
+function _ulozPoistnuKopiuPredPrvouSync() {
+    try {
+        if (localStorage.getItem('easycena_pred_prvou_sync')) return;
+        localStorage.setItem('easycena_pred_prvou_sync', JSON.stringify({
+            cas: Date.now(),
+            archiv: archiv,
+            katalog: katalog
+        }));
+    } catch (e) {
+        console.warn('Poistnú kópiu pred prvou synchronizáciou sa nepodarilo uložiť:', e);
+    }
+}
+
 function _vratSyncZnacku(predosla) {
     try {
         const meta = _nacitajMeta();
@@ -4388,11 +4413,17 @@ async function _skusPullOnOpen() {
             // KONFLIKT — obe strany sa zmenili od posledného sync-u.
             aktualizujCloudStatus('pending');
             _zobrazKonfliktDialog(cloudData, najnovsi);
-        } else if (cmp.prvaSynchronizacia && (cmp.localZmenaOdSync || (cmp.lastSync === 0 && (katalog.length || archiv.length)))) {
-            // Prvá synchronizácia tohto zariadenia a má vlastné neodoslané dáta
-            // (alebo dáta, ktoré nikdy neboli v tomto Drive): bezstratovo zlúčiť
-            // a výsledok odoslať — nič sa neprepíše naslepo a nevznikne dialóg,
-            // v ktorom by sa dalo omylom zvoliť "Stiahnuť cloud verziu".
+        } else if (cmp.prvaSynchronizacia && (
+                cmp.localZmenaOdSync ||
+                (cmp.lastSync === 0 && (katalog.length || archiv.length)) ||
+                _cloudStarsiPodlaDat(cloudData))) {
+            // Prvá synchronizácia tohto zariadenia a:
+            //  - má vlastné neodoslané zmeny, alebo
+            //  - staré dáta bez značiek, ktoré nikdy neboli v tomto Drive, alebo
+            //  - najnovšia záloha v Drive je podľa značiek ponúk/katalógu STARŠIA
+            //    než dáta tu (napr. najnovšiu niekto v Drive zmazal).
+            // Bezstratovo zlúčiť a výsledok odoslať — nič sa neprepíše naslepo
+            // a nevznikne dialóg, v ktorom by sa dalo omylom zvoliť "Stiahnuť".
             _tichoZlucSCloudom(cloudData, najnovsi);
             ukazToast('☁️ Zosúladené so zálohou v Drive', 'info', 3000);
             _spustiAutoPush();
@@ -4400,6 +4431,7 @@ async function _skusPullOnOpen() {
             // Cloud sa zmenil (alebo prvá synchronizácia bez vlastných zmien),
             // lokál nie → čisté stiahnutie: rešpektuje zmazania aj profil z
             // iných zariadení a nič zbytočne nenahráva.
+            if (cmp.prvaSynchronizacia) _ulozPoistnuKopiuPredPrvouSync();
             _aplikujZalohu(cloudData);
             _ulozLastSync(cmp.cloudMax);
             _ulozLastSyncSubor(najnovsi);
