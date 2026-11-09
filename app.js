@@ -7,9 +7,29 @@ if ('serviceWorker' in navigator) {
 // zariadení vidieť, či už beží nová verzia. Pri každom nasadení ju zvýš.
 // Zámerne hneď na začiatku súboru: vypíše sa aj vtedy, keby zvyšok zlyhal.
 const VERZIA_APPKY = '2026-10-05.2';
+
+// Testovacia verzia = tá istá appka nasadená na inej adrese (testovací
+// repozitár, lokálna kópia). Spozná sa podľa adresy: všetko okrem ostrej
+// adresy je test. Na ostrej adrese sa nemení nič. Test má výrazný pruh,
+// inú farbu lišty a zálohuje do samostatného priečinka na Drive, aby sa
+// testovacie dáta nikdy nemiešali s ostrými.
+// POZOR: ak sa ostrá appka raz presunie na vlastnú doménu, treba ju doplniť sem.
+const OSTRE_ADRESY = ['88orangebox-lang.github.io'];
+const JE_TESTOVACIA_VERZIA = !OSTRE_ADRESY.includes(location.hostname);
+
 document.addEventListener('DOMContentLoaded', () => {
     const verziaEl = document.getElementById('verzia-appky');
-    if (verziaEl) verziaEl.textContent = 'Verzia ' + VERZIA_APPKY;
+    if (verziaEl) verziaEl.textContent = 'Verzia ' + VERZIA_APPKY + (JE_TESTOVACIA_VERZIA ? ' · TESTOVACIA' : '');
+    if (JE_TESTOVACIA_VERZIA) {
+        const pruh = document.createElement('div');
+        pruh.id = 'testovacia-verzia-pruh';
+        pruh.textContent = 'TESTOVACIA VERZIA – nepoužívať na ostré ponuky';
+        pruh.style.cssText = 'background:#f97316;color:#111827;font-weight:bold;text-align:center;padding:6px 10px;font-size:13px;letter-spacing:0.5px;';
+        document.body.insertBefore(pruh, document.body.firstChild);
+        document.title = 'EasyCena TEST';
+        const farbaListy = document.querySelector('meta[name="theme-color"]');
+        if (farbaListy) farbaListy.setAttribute('content', '#f97316');
+    }
 });
 
 let katalog = JSON.parse(localStorage.getItem('easycena_katalog')) || [];
@@ -3575,7 +3595,8 @@ function aktualizujDriveUI() {
 // =====================================================
 // CLOUD ZÁLOHA — UPLOAD JSON DO DRIVE PRIEČINKA
 // =====================================================
-const DRIVE_FOLDER_NAME = 'EasyCena_zalohy';
+// Testovacia verzia zálohuje do vlastného priečinka — nikdy nie do ostrého.
+const DRIVE_FOLDER_NAME = JE_TESTOVACIA_VERZIA ? 'EasyCena_zalohy_TEST' : 'EasyCena_zalohy';
 const DRIVE_API_BASE    = 'https://www.googleapis.com/drive/v3';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3';
 
@@ -4089,7 +4110,7 @@ function _renderZoznamZaloh(overlay, subory) {
     if (!body) return;
 
     if (subory.length === 0) {
-        body.innerHTML = '<div class="sync-meta">V Drive priečinku <strong>EasyCena_zalohy</strong> zatiaľ nie je žiadna záloha.</div>';
+        body.innerHTML = '<div class="sync-meta">V Drive priečinku <strong>' + DRIVE_FOLDER_NAME + '</strong> zatiaľ nie je žiadna záloha.</div>';
         return;
     }
 
