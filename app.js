@@ -4267,20 +4267,32 @@ async function _driveStiahniSubor(fileId) {
 }
 
 // Auto-cleanup starých záloh v Drive priečinku — volá sa po každom úspešnom push.
-// Zachová posledných `keepCount` súborov, zvyšok zmaže (presunie do trash).
+// POZOR: mazanie cez Drive API je TRVALÉ (súbory nejdú do koša).
+// Zmaže súbor len vtedy, keď je ZÁROVEŇ za hranicou počtu (keepCount najnovších
+// ostáva vždy) A starší než ZALOHY_MIN_VEK_MS. História tak pokrýva aspoň
+// posledné 2 dni bez ohľadu na to, koľko záloh medzitým vzniklo (predtým len
+// 20 súborov — pri častom zálohovaní menej než deň).
 // Failsafe: pri chybe len zaloguje a tiché vráti — nikdy nezhodí push flow.
-async function _driveVycistiStareZalohy(keepCount = 20) {
+const ZALOHY_PONECHAT_MIN = 100;
+const ZALOHY_MIN_VEK_MS = 2 * 24 * 60 * 60 * 1000;
+async function _driveVycistiStareZalohy(keepCount = ZALOHY_PONECHAT_MIN) {
     if (!driveAccessToken) return;
     try {
         const folderId = await _driveZistiPriecinokId();
         const q = `'${folderId}' in parents and trashed=false and mimeType='application/json'`;
-        const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,modifiedTime)&orderBy=modifiedTime desc&pageSize=200`;
+        const url = `${DRIVE_API_BASE}/files?q=${encodeURIComponent(q)}&fields=files(id,modifiedTime)&orderBy=modifiedTime desc&pageSize=1000`;
         const resp = await fetch(url, { headers: { Authorization: 'Bearer ' + driveAccessToken } });
         if (!resp.ok) return;
         const data = await resp.json();
         const files = data.files || [];
         if (files.length <= keepCount) return;
-        const naMazanie = files.slice(keepCount);
+        // Čas podľa hodín Googlu (modifiedTime), nie podľa hodín zariadenia.
+        const hranica = Date.now() - ZALOHY_MIN_VEK_MS;
+        const naMazanie = files.slice(keepCount).filter(f => {
+            const t = Date.parse(f.modifiedTime || '');
+            return t && t < hranica;
+        });
+        if (naMazanie.length === 0) return;
         // Mažeme paralelne, ale ignorujeme zlyhania jednotlivých súborov
         await Promise.allSettled(naMazanie.map(f =>
             fetch(`${DRIVE_API_BASE}/files/${f.id}`, {
@@ -4288,7 +4300,7 @@ async function _driveVycistiStareZalohy(keepCount = 20) {
                 headers: { Authorization: 'Bearer ' + driveAccessToken }
             })
         ));
-        console.log(`Drive cleanup: zmazaných ${naMazanie.length} starých záloh, ponechaných ${keepCount}.`);
+        console.log(`Drive cleanup: zmazaných ${naMazanie.length} starých záloh, ponechaných ${files.length - naMazanie.length}.`);
     } catch (err) {
         console.warn('Drive cleanup failed (ignorované):', err);
     }
