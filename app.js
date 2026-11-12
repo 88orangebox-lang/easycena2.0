@@ -6,7 +6,7 @@ if ('serviceWorker' in navigator) {
 // Verzia aplikácie — zobrazuje sa na konci Nastavení, aby bolo na každom
 // zariadení vidieť, či už beží nová verzia. Pri každom nasadení ju zvýš.
 // Zámerne hneď na začiatku súboru: vypíše sa aj vtedy, keby zvyšok zlyhal.
-const VERZIA_APPKY = '2026-11-09.2';
+const VERZIA_APPKY = '2026-11-12.1';
 
 // Testovacia verzia = tá istá appka nasadená na inej adrese (testovací
 // repozitár, lokálna kópia). Spozná sa podľa adresy: všetko okrem ostrej
@@ -392,24 +392,11 @@ function generujNoveCislo() {
         pocitadlo.pocet = 0;
     }
 
-    // 1. Zistíme najvyššie poradové číslo v Archíve (vylepšená detekcia)
-    let maxVArchive = 0;
-    archiv.forEach(ponuka => {
-        if (ponuka.cislo) {
-            // Najprv vymažeme zo stringu aktuálny rok, aby sa nám neplietol s poradovým číslom
-            let cisloBezRoka = ponuka.cislo.replace(aktualnyRok.toString(), '');
-            // Až teraz vytiahneme zostávajúce číslice
-            let cislaVPonuke = cisloBezRoka.match(/\d+/g);
-            if (cislaVPonuke) {
-                cislaVPonuke.forEach(cisloStr => {
-                    let cislo = parseInt(cisloStr, 10);
-                    if (cislo > maxVArchive) {
-                        maxVArchive = cislo;
-                    }
-                });
-            }
-        }
-    });
+    // 1. Najvyššie poradové číslo v Archíve — len z čísel, ktoré zodpovedajú
+    //    šablóne v aktuálnom roku (cislovanie.js). Predtým sa brala najväčšia
+    //    skupina číslic z hocijakého čísla, takže po Novom roku vyšlo napr.
+    //    CP-2027-2027 a číslice v texte za číslom posúvali poradie.
+    const maxVArchive = najdiMaxPoradie(sablona, aktualnyRok, archiv.map(ponuka => ponuka.cislo));
 
     // 2. Vyberieme väčšie z dvoch: to čo je v Nastaveniach, alebo to z Archívu
     let nasledujuceCislo = Math.max(pocitadlo.pocet, maxVArchive) + 1;
@@ -419,8 +406,7 @@ function generujNoveCislo() {
     localStorage.setItem('pocitadloPonuk', JSON.stringify(pocitadlo));
 
     // 4. Vytvoríme finálny text a vložíme ho do políčka
-    let naformatovaneCislo = nasledujuceCislo.toString().padStart(3, '0');
-    let vysledneCislo = sablona.replace('{ROK}', aktualnyRok).replace('{CISLO}', naformatovaneCislo);
+    let vysledneCislo = zostavCislo(sablona, aktualnyRok, nasledujuceCislo);
     document.getElementById('cislo-ponuky').value = vysledneCislo;
 
     // 5. Aktualizujeme aj číslo v Nastaveniach
@@ -2187,6 +2173,9 @@ document.getElementById('ulozit-profil-btn').addEventListener('click', () => {
     let pocitadlo = JSON.parse(localStorage.getItem('pocitadloPonuk')) || { rok: aktualnyRok, pocet: 0 };
 
     pocitadlo.pocet = noveCislo - 1;
+    // Ručne nastavené „Nasledujúce číslo“ platí pre aktuálny rok — inak by ho
+    // generujNoveCislo pri starom roku v počítadle hneď vynulovalo.
+    pocitadlo.rok = aktualnyRok;
     localStorage.setItem('pocitadloPonuk', JSON.stringify(pocitadlo));
 
     alert('Profil uložený.');
@@ -2232,7 +2221,8 @@ function nacitajProfil() {
     
     let aktualnyRok = new Date().getFullYear();
     let pocitadlo = JSON.parse(localStorage.getItem('pocitadloPonuk')) || { rok: aktualnyRok, pocet: 0 };
-    document.getElementById('profil-pocitadlo').value = pocitadlo.pocet + 1;
+    // Počítadlo z minulého roka sa v novom roku nuluje → ďalšie číslo je 1.
+    document.getElementById('profil-pocitadlo').value = (pocitadlo.rok < aktualnyRok) ? 1 : pocitadlo.pocet + 1;
 
     // Viditeľnosť per‑ponuka DPH prepínača podľa toho, či je firma platca DPH
     if (typeof aktualizujDPHprepinacViditelnost === 'function') aktualizujDPHprepinacViditelnost();
