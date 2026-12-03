@@ -6,7 +6,7 @@ if ('serviceWorker' in navigator) {
 // Verzia aplikácie — zobrazuje sa na konci Nastavení, aby bolo na každom
 // zariadení vidieť, či už beží nová verzia. Pri každom nasadení ju zvýš.
 // Zámerne hneď na začiatku súboru: vypíše sa aj vtedy, keby zvyšok zlyhal.
-const VERZIA_APPKY = '2026-11-15.1';
+const VERZIA_APPKY = '2026-12-03.1';
 
 // =====================================================
 // POISTKA: NEÚPLNÁ AKTUALIZÁCIA
@@ -3114,10 +3114,37 @@ document.getElementById('btn-zdielat-pdf').addEventListener('click', () => vygen
 // ZÁLOHA A OBNOVA DÁT
 // ==========================================
 
+// K7: čisté kontroly pre zálohu (bez DOM a úložiska) — testy: node testy/zaloha.test.js
+// Platná značka = má id, názov je text a logo je obrázok (začína na data:image/).
+// Ostatné položky (poškodená alebo ručne upravená záloha) sa vynechajú.
+function vyberPlatneZnacky(zoznam) {
+    if (!Array.isArray(zoznam)) return [];
+    return zoznam.filter(z => z !== null && typeof z === 'object' && !Array.isArray(z) &&
+        z.id !== undefined && z.id !== null && z.id !== '' &&
+        typeof z.nazov === 'string' &&
+        typeof z.logoBase64 === 'string' && z.logoBase64.startsWith('data:image/'));
+}
+
+// Platné počítadlo číslovania ponúk = { rok: celé číslo, pocet: celé číslo 0 a viac }.
+// Vráti novú kópiu { rok, pocet }, inak null.
+function platnePocitadloPonuk(hodnota) {
+    if (!hodnota || typeof hodnota !== 'object' || Array.isArray(hodnota)) return null;
+    if (!Number.isInteger(hodnota.rok) || !Number.isInteger(hodnota.pocet) || hodnota.pocet < 0) return null;
+    return { rok: hodnota.rok, pocet: hodnota.pocet };
+}
+
 function vytvorDataZalohy() {
     // Naskladáme celú pamäť do jedného objektu
     const meta = (typeof _nacitajMeta === 'function') ? _nacitajMeta() : { modifiedAt: {} };
     const deviceLabel = (typeof nacitajDeviceLabel === 'function') ? nacitajDeviceLabel() : '';
+
+    // K7: logá značiek výrobcov a skutočné počítadlo číslovania. Poškodený údaj
+    // v zariadení nesmie zablokovať celú zálohu: značky sa vtedy vynechajú
+    // (obnova takej zálohy nechá značky v zariadení bez zmeny) a počítadlo je null.
+    let znacky;
+    try { znacky = JSON.parse(localStorage.getItem('easycena_znacky')) || []; } catch (e) { znacky = undefined; }
+    let pocitadloPonuk = null;
+    try { pocitadloPonuk = platnePocitadloPonuk(JSON.parse(localStorage.getItem('pocitadloPonuk'))); } catch (e) { pocitadloPonuk = null; }
 
     const zaloha = {
         katalog: localStorage.getItem('easycena_katalog') ? JSON.parse(localStorage.getItem('easycena_katalog')) : [],
@@ -3130,12 +3157,19 @@ function vytvorDataZalohy() {
         pocitadlo: localStorage.getItem('easycena_pocitadlo') || 1,
         nastavenia: localStorage.getItem('easycena_nastavenia') ? JSON.parse(localStorage.getItem('easycena_nastavenia')) : null,
 
+        // K7: zapisuje ich späť len výslovná obnova zálohy, synchronizácia nie
+        // (pozri _aplikujZalohu). Starý kľúč pocitadlo vyššie ostáva kvôli
+        // starším verziám appky; číslovanie používa pocitadloPonuk { rok, pocet }.
+        znacky: znacky,
+        pocitadloPonuk: pocitadloPonuk,
+
         // _meta pre 3-way merge sync model — pridané v Commit 3.1
+        // schemaVersion 2 = záloha so značkami a počítadlom (K7); hodnotu appka nikde nečíta.
         _meta: {
             modifiedAt: meta.modifiedAt || {},
             deviceLabel: deviceLabel,
             exportedAt: Date.now(),
-            schemaVersion: 1
+            schemaVersion: 2
         }
     };
 
@@ -3180,7 +3214,15 @@ function inteligentnaZaloha() {
 
 // Aplikuje obsah zálohy do localStorage. Volaná z lokálnej obnovy aj z Drive obnovy.
 // NEROBÍ confirm/alert/reload — to si rieši volajúci.
-function _aplikujZalohu(data) {
+// moznosti.obnova === true dávajú LEN dve výslovné obnovy (zo súboru a zo zoznamu
+// záloh v Drive): vtedy sa zapíšu aj logá značiek a počítadlo číslovania (K7).
+// Synchronizácia volá bez možností a tieto dva údaje v zariadení nemení —
+// bezpečné zlučovanie značiek by potrebovalo evidenciu zmazaných.
+// Vráti { znackyNeulozene: true }, ak sa logá značiek nepodarilo zapísať
+// (plné úložisko); ostatné dáta sú vtedy už obnovené.
+function _aplikujZalohu(data, moznosti) {
+    const obnova = !!moznosti && moznosti.obnova === true;
+    const vysledok = { znackyNeulozene: false };
     if (data.katalog) {
         katalog = data.katalog;
         localStorage.setItem('easycena_katalog', JSON.stringify(data.katalog));
@@ -3199,6 +3241,13 @@ function _aplikujZalohu(data) {
     if (data.pocitadlo) localStorage.setItem('easycena_pocitadlo', data.pocitadlo);
     if (data.nastavenia) localStorage.setItem('easycena_nastavenia', JSON.stringify(data.nastavenia));
 
+    // K7: počítadlo číslovania — len pri výslovnej obnove a len platné.
+    // Inak ostane počítadlo v zariadení.
+    if (obnova) {
+        const pocitadloZoZalohy = platnePocitadloPonuk(data.pocitadloPonuk);
+        if (pocitadloZoZalohy) localStorage.setItem('pocitadloPonuk', JSON.stringify(pocitadloZoZalohy));
+    }
+
     // Sync meta — ak záloha obsahuje _meta, prevezmeme jej timestampy
     // (aby sme po obnove vedeli, "kedy bola táto verzia naposledy zmenená")
     if (data._meta && data._meta.modifiedAt) {
@@ -3206,6 +3255,22 @@ function _aplikujZalohu(data) {
             modifiedAt: data._meta.modifiedAt
         }));
     }
+
+    // K7: logá značiek — len pri výslovnej obnove, ako POSLEDNÉ a samostatne:
+    // sú najväčšie, a keď sa pre plné úložisko nezmestia, ostatné dáta ostanú
+    // obnovené a volajúci to oznámi. Staršia záloha bez kľúča znacky nechá
+    // značky v zariadení bez zmeny.
+    if (obnova && Array.isArray(data.znacky)) {
+        const platneZnacky = vyberPlatneZnacky(data.znacky);
+        try {
+            localStorage.setItem('easycena_znacky', JSON.stringify(platneZnacky));
+            ulozeneZnacky = platneZnacky;
+        } catch (e) {
+            console.error('Obnova lôg značiek zlyhala:', e);
+            vysledok.znackyNeulozene = true;
+        }
+    }
+    return vysledok;
 }
 
 function obnovitZalohu(event) {
@@ -3218,8 +3283,14 @@ function obnovitZalohu(event) {
             const data = JSON.parse(e.target.result);
 
             if (confirm('Naozaj chceš prepísať aktuálne dáta zálohou? Táto akcia sa nedá vrátiť.')) {
-                _aplikujZalohu(data);
-                alert('Dáta boli úspešne obnovené zo zálohy. Aplikácia sa teraz reštartuje.');
+                // Výslovná obnova: zapíše aj logá značiek a počítadlo číslovania (K7)
+                const vysledok = _aplikujZalohu(data, { obnova: true });
+                if (vysledok.znackyNeulozene) {
+                    // Úspech sa nehlási — logá značiek sa pre plné úložisko neuložili
+                    alert('Pozor: logá značiek výrobcov sa zo zálohy neuložili – v zariadení je málo miesta. Ostatné dáta zo zálohy sú obnovené. Aplikácia sa teraz reštartuje.');
+                } else {
+                    alert('Dáta boli úspešne obnovené zo zálohy. Aplikácia sa teraz reštartuje.');
+                }
                 location.reload(); // Reštart pre načítanie profilu a lôg
             }
         } catch (error) {
@@ -3483,7 +3554,9 @@ document.getElementById('pridat-znacku-btn').addEventListener('click', function(
                 
                 ulozeneZnacky.push(novaZnacka);
                 localStorage.setItem('easycena_znacky', JSON.stringify(ulozeneZnacky));
-                
+                // K7: logá značiek sú v zálohe — naplánovať novú zálohu
+                if (typeof oznacZmeneny === 'function') oznacZmeneny('znacky');
+
                 vykresliZoznamZnaciek();
                 
                 // Vyčistenie políčok po úspešnom pridaní
@@ -3505,6 +3578,8 @@ window.zmazatZnacku = function(id) {
     if(confirm('Naozaj chceš zmazať túto značku?')) {
         ulozeneZnacky = ulozeneZnacky.filter(z => z.id !== id);
         localStorage.setItem('easycena_znacky', JSON.stringify(ulozeneZnacky));
+        // K7: logá značiek sú v zálohe — naplánovať novú zálohu
+        if (typeof oznacZmeneny === 'function') oznacZmeneny('znacky');
         vykresliZoznamZnaciek();
     }
 };
@@ -3970,7 +4045,7 @@ document.addEventListener('DOMContentLoaded', () => {
 // SYNC META — modifiedAt timestampy pre katalog/profil/archiv
 // =====================================================
 // easycena_meta = {
-//   modifiedAt: { katalog: ms, profil: ms, archiv: ms, _sync: ms },
+//   modifiedAt: { katalog: ms, profil: ms, archiv: ms, znacky: ms, _sync: ms },
 //   deviceLabel: '...'   // duplikát z easycena_device_label, pre zálohu
 // }
 // _sync nie je typ dát: je to poradová značka poslednej nahratej zálohy.
@@ -3986,7 +4061,9 @@ function _nacitajMeta() {
 function _ulozMeta(meta) {
     localStorage.setItem('easycena_meta', JSON.stringify(meta));
 }
-// Označí, že daný typ dát bol zmenený teraz. typ: 'katalog' | 'profil' | 'archiv'
+// Označí, že daný typ dát bol zmenený teraz. typ: 'katalog' | 'profil' | 'archiv' | 'znacky'
+// 'znacky' (K7) len naplánuje zálohu: synchronizácia značky medzi zariadeniami
+// neprenáša a zlúčenie (_zlucData) túto značku času do výsledku neprenesie.
 function oznacZmeneny(typ) {
     const meta = _nacitajMeta();
     if (!meta.modifiedAt) meta.modifiedAt = {};
@@ -5028,14 +5105,23 @@ async function _stiahniAObnovZoDrive(overlay, fileId, fileName) {
         }
         const data = await resp.json();
 
-        // Aplikuj zálohu cez zdieľaný helper (rovnaký ako pre lokálny obnovitZalohu)
-        _aplikujZalohu(data);
+        // Aplikuj zálohu cez zdieľaný helper (rovnaký ako pre lokálny obnovitZalohu).
+        // Výslovná obnova: zapíše aj logá značiek a počítadlo číslovania (K7).
+        const vysledok = _aplikujZalohu(data, { obnova: true });
         // Sync sa stal — od teraz lokál reflektuje cloud verziu
         _ulozLastSync(_maxModifiedAt((_nacitajMeta() || {}).modifiedAt));
         // Identitu zabudnúť: správanie po obnove ostáva rovnaké ako doteraz
         // (pri ďalšom otvorení sa porovná s najnovšou zálohou). Trvalú obnovu
         // staršej zálohy rieši samostatná oprava (kolo 4).
         localStorage.removeItem('easycena_last_sync_file');
+
+        if (vysledok.znackyNeulozene) {
+            // Úspech sa nehlási — upozornenie musí byť vidieť ešte pred reštartom
+            _zatvorModal(overlay);
+            alert('Pozor: logá značiek výrobcov sa zo zálohy neuložili – v zariadení je málo miesta. Ostatné dáta zo zálohy sú obnovené. Aplikácia sa teraz reštartuje.');
+            location.reload();
+            return;
+        }
 
         if (typeof ukazToast === 'function') ukazToast('☁️ Záloha obnovená — aplikácia sa reštartuje', 'success');
         _zatvorModal(overlay);
