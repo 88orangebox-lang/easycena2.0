@@ -6,7 +6,7 @@ if ('serviceWorker' in navigator) {
 // Verzia aplikácie — zobrazuje sa na konci Nastavení, aby bolo na každom
 // zariadení vidieť, či už beží nová verzia. Pri každom nasadení ju zvýš.
 // Zámerne hneď na začiatku súboru: vypíše sa aj vtedy, keby zvyšok zlyhal.
-const VERZIA_APPKY = '2026-12-03.1';
+const VERZIA_APPKY = '2026-12-03.2';
 
 // =====================================================
 // POISTKA: NEÚPLNÁ AKTUALIZÁCIA
@@ -36,7 +36,7 @@ const VERZIA_APPKY = '2026-12-03.1';
             'cislovanie.js': [typeof najdiMaxPoradie, typeof zostavCislo],
             'archivLogika.js': [typeof odstranSupisoveKluce, typeof jePonukaPrepisanaSupisom,
                 typeof pripravUlozenieDoArchivu, typeof otvorPonukuZoZaznamu,
-                typeof otvorSupisZoZaznamu, typeof zlucZaznamSoSupisom]
+                typeof otvorSupisZoZaznamu, typeof zlucZaznamSoSupisom, typeof doplnSupisyZLokalu]
         };
         chybajuce = Object.keys(potrebne)
             .filter(subor => potrebne[subor].some(typ => typ !== 'function'));
@@ -4587,14 +4587,21 @@ async function _skusPullOnOpen() {
             // lokál nie → čisté stiahnutie: rešpektuje zmazania aj profil z
             // iných zariadení a nič zbytočne nenahráva.
             if (cmp.prvaSynchronizacia) _ulozPoistnuKopiuPredPrvouSync();
-            _aplikujZalohu(cloudData);
+            // Poistka súpisu: súpis prác, ktorý v zálohe z iného zariadenia chýba
+            // (napr. ho zahodila staršia verzia appky), sa v tomto zariadení
+            // nezahodí (archivLogika.js). Bez doplnenia ostáva všetko ako doteraz.
+            const doplnenie = doplnSupisyZLokalu(cloudData.archiv, archiv);
+            _aplikujZalohu(doplnenie.doplnene > 0 ? Object.assign({}, cloudData, { archiv: doplnenie.archiv }) : cloudData);
             _ulozLastSync(cmp.cloudMax);
             _ulozLastSyncSubor(najnovsi);
+            // Doplnený súpis sa musí dostať aj do Drive — ostane ako čakajúca zmena.
+            if (doplnenie.doplnene > 0) oznacZmeneny('archiv');
             const odKoho = (cloudData._meta.deviceLabel) ? ('zo zariadenia ' + cloudData._meta.deviceLabel) : 'z cloudu';
             // Smart reload: re-render UI bez stratiti rozrobenej ponuky/scrollu
             _aktualizujUiPoSync();
             ukazToast('☁️ Stiahnuté novšie zmeny ' + odKoho, 'info', 3000);
-            aktualizujCloudStatus('ok');
+            if (doplnenie.doplnene > 0) ukazToast(_textZachovanySupis(doplnenie.doplnene), 'info', 6000);
+            aktualizujCloudStatus(doplnenie.doplnene > 0 ? 'pending' : 'ok');
         } else if (cmp.localZmenaOdSync) {
             // Zmenil sa len lokál — odoslať hneď, nečakať na ďalšiu zmenu.
             _spustiAutoPush();
@@ -4605,6 +4612,12 @@ async function _skusPullOnOpen() {
         console.warn('Pull on open failed:', err);
         aktualizujCloudStatus('error');
     }
+}
+
+// Hlásenie poistky súpisu (čisté stiahnutie aj „Stiahnuť cloud verziu“).
+function _textZachovanySupis(pocet) {
+    return 'Súpis prác pri ' + pocet + (pocet === 1 ? ' ponuke' : ' ponukách') +
+        ' ostal zachovaný; v zálohe z iného zariadenia chýbal.';
 }
 
 // Vráti metadata najnovšieho JSON súboru v priečinku EasyCena_zalohy, alebo null.
@@ -4900,8 +4913,15 @@ async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
         }
 
         let finalData;
+        let doplnene = 0;
         if (action === 'merge') finalData = _zlucData(cloudData);
-        else if (action === 'cloud') finalData = cloudData;
+        else if (action === 'cloud') {
+            // Poistka súpisu: súpis prác, ktorý v cloudovej verzii chýba (alebo je
+            // starší), sa v tomto zariadení nezahodí (archivLogika.js).
+            const doplnenie = doplnSupisyZLokalu(cloudData.archiv, archiv);
+            doplnene = doplnenie.doplnene;
+            finalData = doplnene > 0 ? Object.assign({}, cloudData, { archiv: doplnenie.archiv }) : cloudData;
+        }
         else throw new Error('Neznáma akcia: ' + action);
 
         // Aplikuj výsledok lokálne
@@ -4911,13 +4931,20 @@ async function _vyriesKonflikt(action, cloudData, overlay, cloudSubor) {
 
         if (action === 'cloud') {
             // Lokál je teraz presne cloudová verzia — nie je čo nahrávať
-            // (predtým sa nahral zbytočný rovnaký súbor).
+            // (predtým sa nahral zbytočný rovnaký súbor). Výnimka: poistka
+            // súpisu doplnila súpis prác (pozri nižšie).
             _ulozLastSync(cloudMax);
             _ulozLastSyncSubor(cloudSubor);
-            aktualizujCloudStatus('ok');
+            // Poistka súpisu: doplnený súpis sa musí dostať aj do Drive — ostane
+            // ako čakajúca zmena (odošle sa po reštarte pri otvorení appky).
+            if (doplnene > 0) oznacZmeneny('archiv');
+            aktualizujCloudStatus(doplnene > 0 ? 'pending' : 'ok');
             _zatvorModal(overlay);
-            ukazToast('☁️ Stiahnuté z cloudu — reštartujem', 'success', 1500);
-            setTimeout(() => location.reload(), 1500);
+            // Pri doplnenom súpise dlhšia pauza pred reštartom, aby sa hlásenie dalo prečítať.
+            const pauza = doplnene > 0 ? 6000 : 1500;
+            ukazToast('☁️ Stiahnuté z cloudu — reštartujem', 'success', pauza);
+            if (doplnene > 0) ukazToast(_textZachovanySupis(doplnene), 'info', pauza);
+            setTimeout(() => location.reload(), pauza);
             return;
         }
 

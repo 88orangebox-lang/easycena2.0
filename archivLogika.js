@@ -201,7 +201,33 @@ function zlucZaznamSoSupisom(vitaz, porazeny) {
     return vysledok;
 }
 
+// Poistka súpisu pri čistom stiahnutí zálohy z Drive (pri otvorení appky a pri
+// voľbe „Stiahnuť cloud verziu“). Cloudový archív sa berie ako celok, ale záznam,
+// ktorý má v tomto zariadení súpis prác a v cloude ho nemá (alebo má starší),
+// si súpis ponechá — rovnaké pravidlo ako pri zlúčení (cloud = víťaz).
+//  - záznamy len v cloude ostanú bez zmeny;
+//  - záznamy len v zariadení sa NEpridajú (zmazanie na inom zariadení platí);
+//  - záznam bez id sa nepáruje.
+// Vráti { archiv: NOVÉ pole, doplnene: počet záznamov, ktorým sa súpis doplnil
+// alebo vymenil za novší }. Vstupy nemení.
+function doplnSupisyZLokalu(cloudArchiv, lokalnyArchiv) {
+    const lokalnePodlaId = new Map();
+    (Array.isArray(lokalnyArchiv) ? lokalnyArchiv : []).forEach(z => {
+        if (z && z.id !== undefined && z.id !== null) lokalnePodlaId.set(z.id, z);
+    });
+    let doplnene = 0;
+    const archiv = (Array.isArray(cloudArchiv) ? cloudArchiv : []).map(cloudovy => {
+        const lokalny = (cloudovy && cloudovy.id !== undefined && cloudovy.id !== null)
+            ? lokalnePodlaId.get(cloudovy.id) : undefined;
+        if (!lokalny) return cloudovy;
+        const vysledok = zlucZaznamSoSupisom(cloudovy, lokalny);
+        if (JSON.stringify(vysledok.supis) !== JSON.stringify(cloudovy.supis)) doplnene++;
+        return vysledok;
+    });
+    return { archiv: archiv, doplnene: doplnene };
+}
+
 if (typeof module !== 'undefined') module.exports = {
     odstranSupisoveKluce, jePonukaPrepisanaSupisom, pripravUlozenieDoArchivu,
-    otvorPonukuZoZaznamu, otvorSupisZoZaznamu, zlucZaznamSoSupisom
+    otvorPonukuZoZaznamu, otvorSupisZoZaznamu, zlucZaznamSoSupisom, doplnSupisyZLokalu
 };

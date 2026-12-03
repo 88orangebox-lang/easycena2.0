@@ -4,6 +4,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const vm = require('vm');
 const L = require('../archivLogika.js');
 
 // Skutočná funkcia _zlucArchiv z app.js (app.js sa v Node načítať nedá — potrebuje DOM).
@@ -357,11 +358,233 @@ test('Zmrazené vstupy: funkcie nemenia vstup', () => {
     uloz([z], autosave(L.otvorPonukuZoZaznamu(z)), false, 1, '0');
 });
 
-let preslo = 0;
-const chyby = [];
-testy.forEach(([nazov, fn]) => {
-    try { fn(); preslo++; console.log(`OK    ${nazov}`); }
-    catch (e) { chyby.push(nazov); console.log(`CHYBA ${nazov}\n      ${e.message}`); }
+// --- Poistka súpisu pri čistom stiahnutí z Drive (A10–A14) -----------------------
+
+// Napodobenie verzie 2026-11-09.2 (commit a35eeb7) — tak sa správa aj ostrá verzia
+// 2026-10-04.1: „Uložiť do archívu“ prepíše celý záznam rozpracovanými dátami
+// a zlúčenie pri rovnakom id berie celý novší záznam.
+function staraUlozDoArchivu(archiv, rozpracovane, teraz) {
+    const pole = kopia(archiv);
+    const data = kopia(rozpracovane);
+    data.modifiedAt = teraz;
+    const i = pole.findIndex(p => p.cislo === data.cislo);
+    if (i !== -1) { data.id = pole[i].id; pole[i] = data; } else { data.id = teraz; pole.unshift(data); }
+    return pole;
+}
+function staraZlucArchiv(localArr, cloudArr, localFallback, cloudFallback) {
+    const map = new Map();
+    localArr.forEach(p => {
+        const ts = (typeof p.modifiedAt === 'number') ? p.modifiedAt : localFallback;
+        map.set(p.id, { ponuka: p, ts: ts });
+    });
+    cloudArr.forEach(p => {
+        const ts = (typeof p.modifiedAt === 'number') ? p.modifiedAt : cloudFallback;
+        const existing = map.get(p.id);
+        if (!existing || ts > existing.ts) {
+            map.set(p.id, { ponuka: p, ts: ts });
+        }
+    });
+    return Array.from(map.values()).map(x => x.ponuka).sort((a, b) => (b.id || 0) - (a.id || 0));
+}
+
+// Scenár T7: telefón (nová verzia) uloží k ponuke X súpis (množstvo 5), tablet
+// (stará verzia) má X bez súpisu, uloží ho znova a zlúči starou funkciou →
+// v cloude je X bez súpisu.
+function scenarT7() {
+    const r1 = uloz([], novaPonukaNaPloche(), false, 1000, '19.00');
+    const tablet = kopia(r1.archiv);                                    // tablet pozná X len bez súpisu
+    const plochaSupis = L.otvorSupisZoZaznamu(zmraz(kopia(r1.zaznam)), PROFIL, 'CP-2026-001');
+    plochaSupis.polozky[0].mnozstvo = '5';
+    const r2 = uloz(r1.archiv, autosave(plochaSupis), true, 2000, '52.25');
+    const telefon = kopia(r2.archiv);                                   // 1. telefón: X má súpis, je aj v cloude
+    assert.strictEqual(telefon[0].supis.polozky[0].mnozstvo, '5');
+    const plochaTablet = kopia(tablet[0]);                              // 2. tablet otvorí X a uloží ho znova
+    plochaTablet.meno = 'Ján Testovací (opravené na tablete)';
+    const tabletPoUlozeni = staraUlozDoArchivu(tablet, plochaTablet, 3000);
+    const cloud = staraZlucArchiv(tabletPoUlozeni, kopia(telefon), 0, 0); // 3. staré zlúčenie → do cloudu
+    assert.ok(!cloud[0].supis, 'scenár: v cloude je X bez súpisu');
+    return { telefon, cloud };
+}
+
+// Skutočné _skusPullOnOpen a _vyriesKonflikt z app.js v oddelenom prostredí:
+// napodobené úložisko, Drive, hlásenia a indikátor stavu cloudu.
+function syncProstredie(telefonArchiv, cloudData, lokalnaZmena) {
+    const data = new Map(Object.entries({
+        easycena_archiv: JSON.stringify(telefonArchiv),
+        easycena_katalog: '[]',
+        easycena_meta: JSON.stringify({ modifiedAt: lokalnaZmena ? { archiv: 2500, _sync: 2001 } : { archiv: 2000, _sync: 2001 } }),
+        easycena_last_sync_ms: '2001',
+        easycena_drive_folder_id: 'PRIECINOK',
+        easycena_last_sync_file: JSON.stringify({ id: 'subor-telefon', t: Date.parse('2026-11-02T10:00:00Z'), f: 'PRIECINOK' })
+    }));
+    const log = { toasty: [], stavy: [], vetvy: [], naplanovane: 0, casovace: [], zavrete: 0 };
+    const cloudSubor = { id: 'subor-tablet', createdTime: '2026-11-03T10:00:00Z' };
+    const stavEl = { textContent: '', title: '', classList: { remove() {}, add(c) { log.stavy.push(c); } } };
+    const ctx = {
+        console: { log() {}, warn() {}, error() {} },
+        localStorage: { getItem: k => (data.has(k) ? data.get(k) : null), setItem: (k, v) => { data.set(k, String(v)); }, removeItem: k => { data.delete(k); } },
+        document: { getElementById: id => (id === 'cloud-status' ? stavEl : null) },
+        confirm: () => true,
+        setTimeout: (fn, ms) => { log.casovace.push(ms); },
+        location: { reload() {} },
+        _driveNajdiNajnovsiSubor: async () => cloudSubor,
+        _driveStiahniSubor: async () => JSON.parse(JSON.stringify(cloudData)),
+        _aktualizujUiPoSync: () => { log.vetvy.push('prekreslenie'); },
+        ukazToast: t => { log.toasty.push(t); },
+        _spustiAutoPush: () => { log.vetvy.push('push'); },
+        _zobrazKonfliktDialog: () => { log.vetvy.push('konflikt'); },
+        _tichoZlucSCloudom: () => { log.vetvy.push('tiche-zlucenie'); },
+        _naplanujAutoPush: () => { log.naplanovane++; },
+        _zatvorModal: () => { log.zavrete++; }
+    };
+    vm.createContext(ctx);
+    const mena = ['_skusPullOnOpen', '_vyriesKonflikt', '_porovnajMeta', '_nacitajLastSyncSubor', '_ulozLastSyncSubor',
+        '_cloudStarsiPodlaDat', '_ulozPoistnuKopiuPredPrvouSync', '_lokalCakaNaZalohu', '_maxModifiedAt', '_nacitajLastSync',
+        '_ulozLastSync', '_nacitajMeta', '_ulozMeta', '_aplikujZalohu', 'oznacZmeneny', 'aktualizujCloudStatus',
+        '_textZachovanySupis'];
+    const zApp = meno => {
+        const m = appJs.match(new RegExp('(?:async\\s+)?function ' + meno + '\\([\\s\\S]*?\\r?\\n\\}(?:\\r?\\n|$)'));
+        if (!m) throw new Error('V app.js sa nenašla funkcia ' + meno);
+        return m[0];
+    };
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'archivLogika.js'), 'utf8'), ctx);
+    vm.runInContext('let katalog = []; let archiv = JSON.parse(localStorage.getItem("easycena_archiv"));\n' +
+        'let driveAccessToken = "TOKEN"; let _pullOnOpenSpustenyRaz = false; let _autopushBezi = false;\n' +
+        mena.map(zApp).join('\n'), ctx);
+    return {
+        log, cloudSubor,
+        archiv: () => JSON.parse(data.get('easycena_archiv')),
+        meta: () => JSON.parse(data.get('easycena_meta')).modifiedAt,
+        lastSync: () => Number(data.get('easycena_last_sync_ms')),
+        pullPriOtvoreni: () => vm.runInContext('_skusPullOnOpen()', ctx),
+        stiahnutCloud: () => {
+            ctx.__cloud = JSON.parse(JSON.stringify(cloudData)); ctx.__subor = cloudSubor;
+            ctx.__overlay = { querySelector: () => ({ innerHTML: '' }) };
+            return vm.runInContext('_vyriesKonflikt("cloud", __cloud, __overlay, __subor)', ctx);
+        }
+    };
+}
+const cloudZaloha = cloudArchiv => ({ katalog: [], archiv: cloudArchiv, profil: null,
+    _meta: { modifiedAt: { archiv: 3000, _sync: 3001 }, deviceLabel: 'Tablet' } });
+const TEXT_ZACHOVANY = 'Súpis prác pri 1 ponuke ostal zachovaný; v zálohe z iného zariadenia chýbal.';
+
+test('A10 Scenár T7: po poistke má záznam X súpis s množstvom zo súpisu', async () => {
+    const { telefon, cloud } = scenarT7();
+    // a) čistá funkcia
+    const v = L.doplnSupisyZLokalu(zmraz(kopia(cloud)), zmraz(kopia(telefon)));
+    assert.strictEqual(v.doplnene, 1);
+    assert.strictEqual(v.archiv.length, 1);
+    assert.strictEqual(v.archiv[0].supis.polozky[0].mnozstvo, '5', 'súpis s množstvom 5 ostal');
+    assert.strictEqual(v.archiv[0].polozky[0].mnozstvo, '2', 'ponuka ostala z cloudu');
+    assert.strictEqual(v.archiv[0].meno, 'Ján Testovací (opravené na tablete)', 'zmena z tabletu platí');
+    assert.strictEqual(v.archiv[0].obsahujeSupis, true);
+
+    // b) telefón bez vlastných zmien otvorí appku: čisté stiahnutie cez skutočné _skusPullOnOpen
+    let t = syncProstredie(telefon, cloudZaloha(cloud), false);
+    await t.pullPriOtvoreni();
+    assert.deepStrictEqual(t.log.vetvy, ['prekreslenie'], 'išlo o čisté stiahnutie (bez konfliktu a zlúčenia)');
+    assert.strictEqual(t.archiv()[0].supis.polozky[0].mnozstvo, '5', 'po stiahnutí má X na telefóne súpis');
+    assert.strictEqual(t.archiv()[0].meno, 'Ján Testovací (opravené na tablete)');
+    assert.ok(t.meta().archiv > t.lastSync(), 'doplnený stav čaká na odoslanie do Drive');
+    assert.strictEqual(t.log.naplanovane, 1, 'odoslanie do Drive je naplánované');
+    assert.ok(t.log.toasty.includes(TEXT_ZACHOVANY), 'hlásenie o zachovanom súpise');
+    assert.notStrictEqual(t.log.stavy[t.log.stavy.length - 1], 'ok', 'stav cloudu nesmie ostať „ok“');
+
+    // c) okno konfliktu → „Stiahnuť cloud verziu“ cez skutočné _vyriesKonflikt
+    t = syncProstredie(telefon, cloudZaloha(cloud), true);
+    await t.stiahnutCloud();
+    assert.strictEqual(t.archiv()[0].supis.polozky[0].mnozstvo, '5', 'po voľbe cloudu má X súpis');
+    assert.ok(t.meta().archiv > t.lastSync(), 'doplnený stav čaká na odoslanie do Drive');
+    assert.strictEqual(t.log.naplanovane, 1);
+    assert.ok(t.log.toasty.includes(TEXT_ZACHOVANY), 'hlásenie o zachovanom súpise');
+    assert.notStrictEqual(t.log.stavy[t.log.stavy.length - 1], 'ok', 'stav cloudu nesmie ostať „ok“');
+    assert.deepStrictEqual(t.log.casovace, [6000], 'reštart až po 6 s, aby sa hlásenie dalo prečítať');
 });
-console.log(`\nVýsledok: ${preslo} prešlo, ${chyby.length} zlyhalo.`);
-if (chyby.length) process.exit(1);
+
+test('A11 Záznam zmazaný v cloude sa lokálne nevráti', () => {
+    const { telefon, cloud } = scenarT7();
+    const lenLokal = Object.assign(kopia(telefon[0]), { id: 777, cislo: 'CP-2026-777' }); // má súpis, v cloude zmazaný
+    const v = L.doplnSupisyZLokalu(zmraz(kopia(cloud)), zmraz([kopia(telefon[0]), lenLokal]));
+    assert.strictEqual(v.archiv.length, 1, 'záznam len v lokále sa nepridal');
+    assert.ok(!v.archiv.some(z => z.id === 777));
+    assert.strictEqual(v.doplnene, 1);
+    // záznam len v cloude ostane bez zmeny
+    const lenCloud = zmraz({ id: 888, cislo: 'CP-2026-888', modifiedAt: 10 });
+    const w = L.doplnSupisyZLokalu([lenCloud], zmraz(kopia(telefon)));
+    assert.deepStrictEqual(w.archiv, [lenCloud]);
+    assert.strictEqual(w.doplnene, 0);
+});
+
+test('A12 Oba záznamy majú súpis: ostane ten s novším supis.modifiedAt', () => {
+    const { telefon } = scenarT7();
+    const lokalny = kopia(telefon[0]); lokalny.supis.modifiedAt = 7000; lokalny.supis.cislo = 'LOKÁLNY SÚPIS';
+    const cloudovy = kopia(telefon[0]); cloudovy.supis.modifiedAt = 4000; cloudovy.supis.cislo = 'CLOUDOVÝ SÚPIS';
+    cloudovy.meno = 'Meno z cloudu';
+    zmraz(lokalny); zmraz(cloudovy);
+    let v = L.doplnSupisyZLokalu([cloudovy], [lokalny]);           // lokálny súpis je novší
+    assert.strictEqual(v.archiv[0].supis.cislo, 'LOKÁLNY SÚPIS');
+    assert.strictEqual(v.archiv[0].meno, 'Meno z cloudu', 'ponuka ostala z cloudu');
+    assert.strictEqual(v.doplnene, 1, 'súpis vymenený za novší');
+    v = L.doplnSupisyZLokalu([lokalny], [cloudovy]);               // cloudový súpis je novší
+    assert.strictEqual(v.archiv[0].supis.cislo, 'LOKÁLNY SÚPIS');
+    assert.strictEqual(v.doplnene, 0, 'novší súpis už v cloude je — nič sa nedopĺňa');
+});
+
+test('A13 Cloud aj lokál bez súpisu: doplnene 0, pole rovnaké, správanie ako doteraz', async () => {
+    const lokal = zmraz([{ id: 1, cislo: 'A', modifiedAt: 10 }, { id: 2, cislo: 'B', modifiedAt: 20 }]);
+    const cloudArr = zmraz([{ id: 2, cislo: 'B2', modifiedAt: 30 }, { id: 3, cislo: 'C', modifiedAt: 40 }]);
+    const v = L.doplnSupisyZLokalu(cloudArr, lokal);
+    assert.strictEqual(v.doplnene, 0);
+    assert.deepStrictEqual(v.archiv, cloudArr);
+    assert.deepStrictEqual(L.doplnSupisyZLokalu(undefined, lokal), { archiv: [], doplnene: 0 });
+
+    // Celý tok bez súpisu: zapíše sa presne cloudová záloha, bez novej zmeny a s „ok“
+    const { telefon, cloud } = scenarT7();
+    const telefonBezSupisu = [L.odstranSupisoveKluce(telefon[0])];
+    const cloudData = cloudZaloha(cloud);
+    let t = syncProstredie(telefonBezSupisu, cloudData, false);
+    await t.pullPriOtvoreni();
+    assert.deepStrictEqual(t.archiv(), cloud, 'archív = presne cloud');
+    assert.deepStrictEqual(t.meta(), cloudData._meta.modifiedAt, 'žiadna nová zmena');
+    assert.strictEqual(t.log.naplanovane, 0);
+    assert.deepStrictEqual(t.log.toasty, ['☁️ Stiahnuté novšie zmeny zo zariadenia Tablet']);
+    assert.strictEqual(t.log.stavy[t.log.stavy.length - 1], 'ok');
+
+    t = syncProstredie(telefonBezSupisu, cloudData, true);
+    await t.stiahnutCloud();
+    assert.deepStrictEqual(t.archiv(), cloud);
+    assert.deepStrictEqual(t.meta(), cloudData._meta.modifiedAt);
+    assert.strictEqual(t.log.naplanovane, 0);
+    assert.deepStrictEqual(t.log.toasty, ['☁️ Stiahnuté z cloudu — reštartujem']);
+    assert.strictEqual(t.log.stavy[t.log.stavy.length - 1], 'ok');
+    assert.deepStrictEqual(t.log.casovace, [1500], 'reštart po 1,5 s ako doteraz');
+});
+
+test('A14 doplnSupisyZLokalu nemení vstupy (zmrazené objekty)', () => {
+    const { telefon, cloud } = scenarT7();
+    const c = zmraz(kopia(cloud));
+    const l = zmraz(kopia(telefon));
+    const cPred = kopia(c), lPred = kopia(l);
+    const v = L.doplnSupisyZLokalu(c, l);
+    assert.deepStrictEqual(c, cPred);
+    assert.deepStrictEqual(l, lPred);
+    assert.notStrictEqual(v.archiv, c, 'vracia nové pole');
+    assert.ok(!c[0].supis, 'cloudový záznam ostal bez súpisu');
+    // archivLogika.js nebeží v 'use strict' — zápis do zmrazeného objektu by sa
+    // potichu ignoroval. Preto aj nezmrazené kópie: po volaní musia byť rovnaké.
+    const c2 = kopia(cPred), l2 = kopia(lPred);
+    L.doplnSupisyZLokalu(c2, l2);
+    assert.deepStrictEqual(c2, cPred, 'cloudový vstup sa nezmenil');
+    assert.deepStrictEqual(l2, lPred, 'lokálny vstup sa nezmenil');
+});
+
+(async () => {
+    let preslo = 0;
+    const chyby = [];
+    for (const [nazov, fn] of testy) {
+        try { await fn(); preslo++; console.log(`OK    ${nazov}`); }
+        catch (e) { chyby.push(nazov); console.log(`CHYBA ${nazov}\n      ${e.message}`); }
+    }
+    console.log(`\nVýsledok: ${preslo} prešlo, ${chyby.length} zlyhalo.`);
+    if (chyby.length) process.exit(1);
+})();
